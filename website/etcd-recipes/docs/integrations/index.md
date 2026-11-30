@@ -6,7 +6,7 @@ pull in Jackson only if you want Jackson, and Micrometer only if you want Microm
 
 ## Artifacts
 
-All published to Maven Central under the group `com.pambrose`, at version **0.13.0**.
+All published to Maven Central under the group `com.pambrose`, at version **0.13.1**.
 
 | Artifact | What it gives you |
 | --- | --- |
@@ -20,13 +20,13 @@ All published to Maven Central under the group `com.pambrose`, at version **0.13
 
     ```kotlin
     dependencies {
-      implementation("com.pambrose:etcd-recipes-core:0.13.0")
+      implementation("com.pambrose:etcd-recipes-core:0.13.1")
 
       // Optional, pick what you need:
-      implementation("com.pambrose:etcd-recipes-jackson:0.13.0")
-      implementation("com.pambrose:etcd-recipes-micrometer:0.13.0")
-      implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.13.0")
-      implementation("com.pambrose:etcd-recipes-ktor:0.13.0")
+      implementation("com.pambrose:etcd-recipes-jackson:0.13.1")
+      implementation("com.pambrose:etcd-recipes-micrometer:0.13.1")
+      implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.13.1")
+      implementation("com.pambrose:etcd-recipes-ktor:0.13.1")
     }
     ```
 
@@ -36,13 +36,13 @@ All published to Maven Central under the group `com.pambrose`, at version **0.13
     <dependency>
       <groupId>com.pambrose</groupId>
       <artifactId>etcd-recipes-core</artifactId>
-      <version>0.13.0</version>
+      <version>0.13.1</version>
     </dependency>
     <!-- Optional; each brings etcd-recipes-core transitively. -->
     <dependency>
       <groupId>com.pambrose</groupId>
       <artifactId>etcd-recipes-jackson</artifactId>
-      <version>0.13.0</version>
+      <version>0.13.1</version>
     </dependency>
     ```
 
@@ -53,9 +53,9 @@ The framework versions each satellite is built against:
 
 | Artifact | Built against |
 | --- | --- |
-| `etcd-recipes-jackson` | Jackson 2.22.x |
-| `etcd-recipes-micrometer` | Micrometer 1.17.x |
-| `etcd-recipes-spring-boot-starter` | Spring Boot 4.1.x |
+| `etcd-recipes-jackson` | Jackson 2.23.x |
+| `etcd-recipes-micrometer` | Micrometer 1.18.x |
+| `etcd-recipes-spring-boot-starter` | Spring Boot 4.2.x |
 | `etcd-recipes-ktor` | Ktor 3.6.x |
 
 Each is an `api` dependency of its own module only — the core artifact pulls in none of

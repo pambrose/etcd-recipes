@@ -134,7 +134,7 @@ connectToEtcd(EtcdConnectionConfig(endpoints = urls, namespace = "/myapp/", user
 
 Two optional modules wire that into the common server stacks.
 
-**Spring Boot 4.1.x** (`etcd-recipes-spring-boot-starter`) — configure `application.yml` and the
+**Spring Boot 4.2.x** (`etcd-recipes-spring-boot-starter`) — configure `application.yml` and the
 client is auto-configured (and closed gracefully on shutdown), alongside an `EtcdRecipes` factory
 bean and an optional Actuator `etcd` health indicator. Every bean is `@ConditionalOnMissingBean`, so
 an app can override any of them:
@@ -476,7 +476,7 @@ recipes' own loops. The timeout still applies.
 
 `connectToEtcd` also applies recipe-tuned client defaults before your own builder
 settings (which win): a 5&nbsp;s `connectTimeout` and a 30&nbsp;s
-`retryMaxDuration` bound on jetcd's internal per-call retries. jetcd 0.8.7's own
+`retryMaxDuration` bound on jetcd's internal per-call retries. jetcd 0.8.8's own
 defaults already enable `waitForReady` and gRPC keepalive (30&nbsp;s /
 10&nbsp;s timeout).
 
@@ -554,7 +554,7 @@ repositories {
 }
 
 dependencies {
-    implementation("com.pambrose:etcd-recipes-core:0.13.0")
+    implementation("com.pambrose:etcd-recipes-core:0.13.1")
 }
 ```
 
@@ -562,7 +562,7 @@ If you use a version catalog (`gradle/libs.versions.toml`):
 
 ```toml
 [versions]
-etcd-recipes-core = "0.13.0"
+etcd-recipes-core = "0.13.1"
 
 [libraries]
 etcd-recipes-core = { module = "com.pambrose:etcd-recipes-core", version.ref = "etcd-recipes-core" }
@@ -576,7 +576,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.pambrose:etcd-recipes-core:0.13.0'
+    implementation 'com.pambrose:etcd-recipes-core:0.13.1'
 }
 ```
 
@@ -587,7 +587,7 @@ dependencies {
     <dependency>
         <groupId>com.pambrose</groupId>
         <artifactId>etcd-recipes-core</artifactId>
-        <version>0.13.0</version>
+        <version>0.13.1</version>
     </dependency>
 </dependencies>
 ```
@@ -603,13 +603,13 @@ want it:
 |---|---|
 | `com.pambrose:etcd-recipes-jackson` | `JacksonCodec<T>` — an `EtcdCodec` for projects using Jackson rather than kotlinx-serialization |
 | `com.pambrose:etcd-recipes-micrometer` | `MicrometerEtcdMetrics` (the `EtcdMetrics` backend) and the `EtcdGauges` binders |
-| `com.pambrose:etcd-recipes-spring-boot-starter` | Auto-configured `Client` / `EtcdRecipes` beans plus an optional Actuator health indicator (Spring Boot 4.1.x) |
+| `com.pambrose:etcd-recipes-spring-boot-starter` | Auto-configured `Client` / `EtcdRecipes` beans plus an optional Actuator health indicator (Spring Boot 4.2.x) |
 | `com.pambrose:etcd-recipes-ktor` | The Ktor `Application` plugin (Ktor 3.6.x) |
 
 All four share the core's version:
 
 ```kotlin
-implementation("com.pambrose:etcd-recipes-micrometer:0.13.0")
+implementation("com.pambrose:etcd-recipes-micrometer:0.13.1")
 ```
 
 > **Upgrading from 0.11.0 or earlier:** the core coordinate changed from

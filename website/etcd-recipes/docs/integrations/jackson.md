@@ -4,7 +4,7 @@
 [`EtcdCodec<T>`](../typed-values.md) backed by a Jackson `ObjectMapper`.
 
 ```kotlin
-implementation("com.pambrose:etcd-recipes-jackson:0.13.0")
+implementation("com.pambrose:etcd-recipes-jackson:0.13.1")
 ```
 
 ## Why it is a separate artifact

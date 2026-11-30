@@ -1,5 +1,46 @@
 # Release Notes
 
+## 0.13.1 — 2026-11-30
+
+A maintenance release. The dependencies move forward and the build now guards the public
+API, but the library's behavior and API are unchanged: the new API check compares every
+published module with its 0.13.0 API and finds no difference. Upgrading is a version bump.
+
+### Highlights
+
+**Dependencies.** The core is built with Kotlin 2.4.21 and brings jetcd 0.8.8 and
+kotlinx-serialization 1.13.0. The satellites track Spring Boot 4.2, Micrometer 1.18,
+Jackson 2.23, and Ktor 3.6.2. Gradle 9.9.3 builds it all.
+
+**A guarded public API.** Kotlin's ABI validation keeps a reference dump of each published
+module's API under `<module>/api/`. `check` and pull-request CI fail on any API change
+that isn't recorded with `make api-dump`, so a breaking change can't ship unnoticed.
+
+**A hardened pipeline.** A zizmor audit of the GitHub Actions workflows runs on every pull
+request, every action is pinned to a commit SHA, and checkouts no longer leave a git
+credential on disk. Publishing to Maven Central reads its credentials from the macOS
+keychain instead of `~/.gradle/gradle.properties`.
+
+### Upgrading
+
+No code changes are needed. The Spring Boot starter is now built against Spring Boot 4.2
+(from 4.1) and the Micrometer module against Micrometer 1.18 (from 1.17); each brings that
+version to your classpath unless your build manages another.
+
+The [CHANGELOG](CHANGELOG.md) lists every change.
+
+### Maven coordinates
+
+```kotlin
+implementation("com.pambrose:etcd-recipes-core:0.13.1")
+
+// optional
+implementation("com.pambrose:etcd-recipes-jackson:0.13.1")
+implementation("com.pambrose:etcd-recipes-micrometer:0.13.1")
+implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.13.1")
+implementation("com.pambrose:etcd-recipes-ktor:0.13.1")
+```
+
 ## 0.13.0 — 2026-09-30
 
 A reliability release. A full review of the library found 105 issues, from three critical
