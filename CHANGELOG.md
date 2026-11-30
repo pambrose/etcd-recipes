@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-11-30
+
+A maintenance release: newer dependencies and a stricter build, with no change to the
+library's behavior or public API. The new ABI check compares every published module with
+reference dumps taken from the 0.13.0 sources, and none of them has changed.
+
+### Changed (dependencies)
+
+- `etcd-recipes-core` is built with Kotlin 2.4.21 (from 2.4.20). Its API brings jetcd
+  0.8.8 (from 0.8.7) and kotlinx-serialization 1.13.0 (from 1.11.0); at runtime it uses
+  Guava 33.8.0 (from 33.7.1), common-utils 5.4.0 (from 5.1.0), and kotlin-logging 8.0.7
+  (from 8.0.4).
+- The satellites track Spring Boot 4.2.0 (from 4.1.1), Micrometer 1.18.0 (from 1.17.1),
+  Jackson 2.23.0 (from 2.22.3), and Ktor 3.6.2 (from 3.6.0). Each is an `api` dependency
+  of its own module, so it reaches your classpath at that version unless your build
+  manages another, as a Spring Boot BOM does; the core artifact still pulls in none of
+  them.
+- The examples and tests use Logback 1.6.8 (from 1.6.4), Kotest 6.2.7 (from 6.2.5), MockK
+  1.14.12 (from 1.14.11), and Lincheck 4.0 (from 3.7).
+
 ### Added (build)
 
 - Kotlin's ABI validation checks every published module's public API against a reference
@@ -16,14 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (build)
 
-- Built with Kotlin 2.4.21 (from 2.4.20) and Gradle 9.8.2 (from 9.8.0).
-  `etcd-recipes-core` depends on Guava 33.7.2 (from 33.7.1), common-utils 5.1.1 (from
-  5.1.0), and kotlinx-serialization 1.12.0 (from 1.11.0). The satellites track Spring Boot
-  4.1.2 (from 4.1.1), Micrometer 1.17.2 (from 1.17.1), and Jackson 2.22.4 (from 2.22.3).
-  The examples and tests use Logback 1.6.5 (from 1.6.4) and Kotest 6.2.6 (from 6.2.5).
+- Gradle 9.9.3 (from 9.8.0), Dokka 2.3.0 (from 2.2.0), detekt 2.0.0-alpha.7 (from
+  2.0.0-alpha.6), and the versions plugin 0.67.0 (from 0.64.0). The documentation site's
+  Python dependencies are refreshed.
 - `make versions` lists only the dependencies with newer versions, plus any it could not
   check; `make versions-all` prints the full report, up-to-date dependencies included. The
-  versions plugin is 0.66.0 (from 0.65.0), and the Gradle daemon's heap is 4 GB (from 2 GB).
+  Gradle daemon's heap is 4 GB (from 2 GB).
 - `make publish-maven-central` and `make publish-snapshot` read the Maven Central
   credentials (a Central Portal user token) from the macOS keychain, as they already read
   the signing key's passphrase, and pass them to that Gradle run alone rather than leaving

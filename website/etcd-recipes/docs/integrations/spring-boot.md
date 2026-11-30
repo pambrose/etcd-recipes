@@ -1,10 +1,10 @@
 # Spring Boot
 
 `etcd-recipes-spring-boot-starter` turns a few lines of `application.yml` into a connected,
-shared, gracefully-closed etcd client. It targets **Spring Boot 4.1.x**.
+shared, gracefully-closed etcd client. It targets **Spring Boot 4.2.x**.
 
 ```kotlin
-implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.13.0")
+implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.13.1")
 ```
 
 That is the entire installation. There is no `@EnableEtcd`, no annotation to add, and

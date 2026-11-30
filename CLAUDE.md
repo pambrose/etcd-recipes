@@ -67,7 +67,7 @@ Multi-module Gradle build (`settings.gradle.kts`):
 - **Satellite modules** — each published as its own Maven Central artifact, each depending on `project(":etcd-recipes-core")`. The core module itself stays dependency-free of all of them:
   - **`etcd-recipes-jackson/`** — `JacksonCodec<T>`, an `EtcdCodec` for projects preferring Jackson to kotlinx-serialization.
   - **`etcd-recipes-micrometer/`** — `MicrometerEtcdMetrics` (an `EtcdMetrics` backend) and `EtcdGauges` binders.
-  - **`etcd-recipes-spring-boot-starter/`** — auto-configures `Client` / `EtcdRecipes` beans from `etcd.recipes.*` properties, plus an optional Actuator health indicator. Spring Boot 4.1.x.
+  - **`etcd-recipes-spring-boot-starter/`** — auto-configures `Client` / `EtcdRecipes` beans from `etcd.recipes.*` properties, plus an optional Actuator health indicator. Spring Boot 4.2.x.
   - **`etcd-recipes-ktor/`** — a Ktor `Application` plugin exposing `Application.etcdClient` / `etcdRecipes`. Ktor 3.6.x.
 - **`etcd-recipes-test-runners/`** — test-only module. A runnable shadow JAR with a dispatcher `main()` that routes on `--recipe`/`--role` to per-recipe runners (barrier waiter, election participant, queue consumer, counter incrementer, service registration). Used by the container-based tests under `etcd-recipes-core/src/test/kotlin/io/etcd/recipes/container/`; each participant runs as its own Testcontainers container against a shared etcd container. Wired into the library's test task only when `-PuseTestcontainers` is set.
 - **`specs/`** — TLA+ specifications of the recipes' distributed protocols (the counted barrier's rounds, the read-write lock's admission, the work queue's claims), model-checked by TLC via `specs/tlc.sh`. Each `<Module>.tla` models the Kotlin code as written, one action per RPC, with leases expiring between them; each `<Module>[<Variant>].cfg` is a model. See `specs/README.md`, including how to check that a spec can fail. When changing one of these protocols, update its spec and run `make tla`.
@@ -101,7 +101,7 @@ Test JVMs fork per class (`forkEvery=1`) so background threads / etcd watch conn
 
 ## Versioning
 
-The current development branch is named after the version (e.g. `0.13.0`). Library version lives in `gradle.properties` (`version=...`); Kotlin/dependency versions live in `gradle/libs.versions.toml`; bump both when releasing. All modules share the one version.
+The current development branch is named after the version (e.g. `0.13.1`). Library version lives in `gradle.properties` (`version=...`); Kotlin/dependency versions live in `gradle/libs.versions.toml`; bump both when releasing. All modules share the one version.
 
 The published core coordinate changed in 0.12.0: `com.pambrose:etcd-recipes` → **`com.pambrose:etcd-recipes-core`** (the artifactId derives from the Gradle module name). The satellite modules publish under their own module names. The bare `etcd-recipes` prefix still names the repo, the Dokka footer, and the sibling modules — only the core module carries the `-core` suffix.
 

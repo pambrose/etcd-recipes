@@ -186,7 +186,7 @@ docs — the README download snippets plus several pages on this site. They are 
 version strings, so:
 
 ```bash
-git grep -F '0.13.0'   # find every reference to the outgoing version
+git grep -F '0.13.1'   # find every reference to the outgoing version
 ```
 
 is the reliable way to catch them; do not rely on the list of files staying accurate.

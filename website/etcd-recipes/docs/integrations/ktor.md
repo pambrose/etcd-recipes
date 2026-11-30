@@ -4,7 +4,7 @@
 lifetime and hands the connection to your routes. It targets **Ktor 3.6.x**.
 
 ```kotlin
-implementation("com.pambrose:etcd-recipes-ktor:0.13.0")
+implementation("com.pambrose:etcd-recipes-ktor:0.13.1")
 ```
 
 !!! note "Kotlin only"
