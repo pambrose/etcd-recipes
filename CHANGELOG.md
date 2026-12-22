@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (CI)
+
+- Coverage uploads authenticate to Codecov with GitHub's OIDC token instead of a stored
+  upload token. They run in their own job, so the job that runs the build can't request one.
+
 ## [0.13.1] - 2026-11-30
 
 A maintenance release: newer dependencies and a stricter build, with no change to the
