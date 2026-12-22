@@ -5,7 +5,8 @@ on:
     branches: [master]
   pull_request:
 
-# Least privilege: the jobs only read the repo (Codecov uploads with its own token).
+# Least privilege: the jobs only read the repo. Only the coverage job, which runs none
+# of the build, can also request an OIDC token, to authenticate its upload to Codecov.
 permissions:
   contents: read
 
@@ -81,23 +82,18 @@ jobs:
         # CPU-heavy Lincheck model checks, which run locally (make tests-tc).
         run: ./gradlew check koverXmlReport -PuseTestcontainers -PskipLincheck
 
-      - name: Upload coverage to Codecov
-        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+      - name: Save the coverage report for the coverage job
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: coverage-report
           # Use the library subproject's report directly. The root aggregate
           # at build/reports/kover/report.xml is empty because the root
           # project has no Kotlin source for Kover 0.9's aggregation to
           # attach to; the per-subproject report has the real data.
-          files: ./etcd-recipes-core/build/reports/kover/report.xml
-          # Do NOT let the action auto-discover reports. Search picks up the
-          # empty root aggregate plus the examples/test-runners reports (no
-          # main source / no tests), which report 0% and, when the named file
-          # is missing after a failed run, get uploaded *instead* of it —
-          # resetting the branch's coverage to 0%.
-          disable_search: true
-          fail_ci_if_error: false
-          token: ${{ secrets.CODECOV_TOKEN }}
+          path: etcd-recipes-core/build/reports/kover/report.xml
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload test reports on failure or cancellation
         if: failure() || cancelled()
@@ -108,3 +104,35 @@ jobs:
             **/build/reports/tests/
             **/build/test-results/
           retention-days: 7
+
+  # A job of its own, so that the build's code (tests, build scripts, plugins) never runs
+  # where an OIDC token can be requested.
+  coverage:
+    name: upload coverage
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # Codecov accepts the job's OIDC token in place of an upload token
+    steps:
+      # Codecov matches the report's paths against the repository's file list
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the coverage report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage-report
+          path: etcd-recipes-core/build/reports/kover
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          files: ./etcd-recipes-core/build/reports/kover/report.xml
+          # Do NOT let the action auto-discover reports: upload only the file named above.
+          disable_search: true
+          fail_ci_if_error: false
