@@ -41,7 +41,7 @@ jobs:
         # A CI run superseded by a newer push, or a docs build skipped because CI didn't
         # pass, records nothing worth keeping
         continue-on-error: true
-        uses: Mattraks/delete-workflow-runs@b3018382ca039b53d238908238bd35d1fb14f8ee # v2.1.0
+        uses: Mattraks/delete-workflow-runs@93cc6b310f2e1f16ade2cf51be59f08a95475721 # v2.1.1
         with:
           retain_days: 7
           keep_minimum_runs: 0
@@ -53,7 +53,7 @@ jobs:
         # keep_minimum_runs counts only runs past retain_days, so a workflow that rarely
         # runs still shows its last 10 runs however old they are
         continue-on-error: true
-        uses: Mattraks/delete-workflow-runs@b3018382ca039b53d238908238bd35d1fb14f8ee # v2.1.0
+        uses: Mattraks/delete-workflow-runs@93cc6b310f2e1f16ade2cf51be59f08a95475721 # v2.1.1
         with:
           retain_days: 30
           keep_minimum_runs: 10
@@ -65,7 +65,7 @@ jobs:
 
       - name: Retry deleting cancelled and skipped runs
         if: steps.noise.outcome == 'failure'
-        uses: Mattraks/delete-workflow-runs@b3018382ca039b53d238908238bd35d1fb14f8ee # v2.1.0
+        uses: Mattraks/delete-workflow-runs@93cc6b310f2e1f16ade2cf51be59f08a95475721 # v2.1.1
         with:
           retain_days: 7
           keep_minimum_runs: 0
@@ -74,7 +74,7 @@ jobs:
 
       - name: Retry deleting runs older than 30 days
         if: steps.age.outcome == 'failure'
-        uses: Mattraks/delete-workflow-runs@b3018382ca039b53d238908238bd35d1fb14f8ee # v2.1.0
+        uses: Mattraks/delete-workflow-runs@93cc6b310f2e1f16ade2cf51be59f08a95475721 # v2.1.1
         with:
           retain_days: 30
           keep_minimum_runs: 10
