@@ -127,7 +127,7 @@ constructor(
         listener.takeLeadership(name)
       } catch (e: Throwable) {
         logger.error(e) { "Exception in LeaderObserver takeLeadership" }
-        runCatching { listener.onError(e) }
+        val _ = runCatching { listener.onError(e) }
         recordException(e)
       }
     }
@@ -141,7 +141,7 @@ constructor(
         listener.relinquishLeadership()
       } catch (e: Throwable) {
         logger.error(e) { "Exception in LeaderObserver relinquishLeadership" }
-        runCatching { listener.onError(e) }
+        val _ = runCatching { listener.onError(e) }
         recordException(e)
       }
     }
@@ -165,7 +165,7 @@ constructor(
             } catch (e: Throwable) {
               logger.error(e) { "Re-reading $leaderKey after watch recovery failed" }
               recordException(e)
-              listeners.forEach { listener -> runCatching { listener.onError(e) } }
+              listeners.forEach { listener -> val _ = runCatching { listener.onError(e) } }
               return
             }
           if (leader != null) setLeader(leader) else clearLeader()
@@ -174,7 +174,7 @@ constructor(
 
       is WatchRecoveryEvent.Failed -> {
         listeners.forEach { listener ->
-          runCatching {
+          val _ = runCatching {
             listener.onError(event.cause ?: EtcdRecipeRuntimeException("Leader watch on $electionPath abandoned"))
           }
         }

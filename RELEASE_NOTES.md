@@ -1,16 +1,18 @@
 # Release Notes
 
-## 0.13.1 — 2026-11-30
+## 0.13.1 — 2026-12-26
 
 A maintenance release. The dependencies move forward and the build now guards the public
 API, but the library's behavior and API are unchanged: the new API check compares every
-published module with its 0.13.0 API and finds no difference. Upgrading is a version bump.
+published module with its 0.13.0 API and finds no difference. Upgrading is a version bump,
+as long as Kotlin callers are on Kotlin 2.4 or newer.
 
 ### Highlights
 
-**Dependencies.** The core is built with Kotlin 2.4.21 and brings jetcd 0.8.8 and
-kotlinx-serialization 1.13.0. The satellites track Spring Boot 4.2, Micrometer 1.18,
-Jackson 2.23, and Ktor 3.6.2. Gradle 9.9.3 builds it all.
+**Dependencies.** The core is built with Kotlin 2.5.0 and brings jetcd 0.8.8 and
+kotlinx-serialization 1.13.0, with every Netty module aligned on 4.2.16. The satellites
+track Spring Boot 4.2, Micrometer 1.18, Jackson 2.23, and Ktor 3.6.3. Gradle 9.9.4 builds it
+all.
 
 **A guarded public API.** Kotlin's ABI validation keeps a reference dump of each published
 module's API under `<module>/api/`. `check` and pull-request CI fail on any API change
@@ -22,6 +24,11 @@ credential on disk. Publishing to Maven Central reads its credentials from the m
 keychain instead of `~/.gradle/gradle.properties`.
 
 ### Upgrading
+
+Kotlin callers need Kotlin 2.4 or newer (from 2.3), because the library is now built with
+Kotlin 2.5. Maven builds should import `io.netty:netty-bom:4.2.16.Final` in their
+`dependencyManagement`: jetcd 0.8.8 otherwise mixes Netty 4.1 and 4.2, and Maven, unlike
+Gradle, doesn't take the alignment from the library.
 
 No code changes are needed. The Spring Boot starter is now built against Spring Boot 4.2
 (from 4.1) and the Micrometer module against Micrometer 1.18 (from 1.17); each brings that

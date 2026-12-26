@@ -199,7 +199,7 @@ constructor(
       // the just-created client. keepAliveClosed stays purely the wait/signal flag.
       keepAliveLease.exchange(null)?.let { kac ->
         kac.close()
-        runCatching { client.deleteKey(myWaitingPath, resilience.rpc) }
+        val _ = runCatching { client.deleteKey(myWaitingPath, resilience.rpc) }
       }
       keepAliveClosed.set(true)
     }
@@ -398,18 +398,26 @@ constructor(
     withRecipeLoggingContext {
       reportLeaseEvent(event)
       when (event) {
-        is LeaseEvent.Suspended -> recordException(event.cause)
+        is LeaseEvent.Suspended -> {
+          recordException(event.cause)
+        }
 
-        is LeaseEvent.Expired -> recordException(
-          event.cause ?: EtcdRecipeRuntimeException("Waiter lease for $barrierPath expired; healing"),
-        )
+        is LeaseEvent.Expired -> {
+          recordException(
+            event.cause ?: EtcdRecipeRuntimeException("Waiter lease for $barrierPath expired; healing"),
+          )
+        }
 
-        is LeaseEvent.Failed -> recordException(
-          event.cause ?: EtcdRecipeRuntimeException("Waiter lease healing for $barrierPath abandoned"),
-        )
+        is LeaseEvent.Failed -> {
+          recordException(
+            event.cause ?: EtcdRecipeRuntimeException("Waiter lease healing for $barrierPath abandoned"),
+          )
+        }
 
-        is LeaseEvent.Restored -> logger.info {
-          "Waiter lease for $barrierPath healed: ${event.oldLeaseId} -> ${event.newLeaseId}"
+        is LeaseEvent.Restored -> {
+          logger.info {
+            "Waiter lease for $barrierPath healed: ${event.oldLeaseId} -> ${event.newLeaseId}"
+          }
         }
       }
     }

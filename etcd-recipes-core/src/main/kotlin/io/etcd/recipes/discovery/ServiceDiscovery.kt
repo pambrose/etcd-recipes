@@ -163,8 +163,8 @@ constructor(
   @Synchronized
   override fun doClose() {
     // Close all child caches and providers tracked by this façade.
-    serviceCacheList.forEach { runCatching { it.close() } }
-    serviceProviderList.forEach { runCatching { it.close() } }
+    serviceCacheList.forEach { val _ = runCatching { it.close() } }
+    serviceProviderList.forEach { val _ = runCatching { it.close() } }
     registry.close()
   }
 

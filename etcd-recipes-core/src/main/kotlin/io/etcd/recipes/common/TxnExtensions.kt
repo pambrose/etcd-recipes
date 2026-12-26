@@ -40,10 +40,7 @@ fun Client.transaction(
   awaitRpc(
     rpc,
     "transaction",
-    kvClient.txn().run {
-      receiver()
-      commit()
-    },
+    kvClient.txn().receiver().commit(),
   )
 
 fun <T> equalTo(

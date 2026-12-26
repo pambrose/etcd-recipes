@@ -92,7 +92,7 @@ fun main(rawArgs: Array<String>) {
           success = false,
           errorMessage = "${t.javaClass.simpleName}: ${t.message}",
         )
-      runCatching {
+      val _ = runCatching {
         connectToEtcd([etcd]) { client -> client.recordResult(failure) }
       }
       failure

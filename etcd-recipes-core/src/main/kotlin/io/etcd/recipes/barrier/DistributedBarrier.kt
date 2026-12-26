@@ -158,18 +158,26 @@ constructor(
   private fun onBarrierLeaseEvent(event: LeaseEvent) {
     reportLeaseEvent(event)
     when (event) {
-      is LeaseEvent.Suspended -> recordException(event.cause)
+      is LeaseEvent.Suspended -> {
+        recordException(event.cause)
+      }
 
-      is LeaseEvent.Expired -> recordException(
-        event.cause ?: EtcdRecipeRuntimeException("Barrier lease for $barrierPath expired; healing"),
-      )
+      is LeaseEvent.Expired -> {
+        recordException(
+          event.cause ?: EtcdRecipeRuntimeException("Barrier lease for $barrierPath expired; healing"),
+        )
+      }
 
-      is LeaseEvent.Failed -> recordException(
-        event.cause ?: EtcdRecipeRuntimeException("Barrier lease healing for $barrierPath abandoned"),
-      )
+      is LeaseEvent.Failed -> {
+        recordException(
+          event.cause ?: EtcdRecipeRuntimeException("Barrier lease healing for $barrierPath abandoned"),
+        )
+      }
 
-      is LeaseEvent.Restored -> logger.info {
-        "Barrier lease for $barrierPath healed: ${event.oldLeaseId} -> ${event.newLeaseId}"
+      is LeaseEvent.Restored -> {
+        logger.info {
+          "Barrier lease for $barrierPath healed: ${event.oldLeaseId} -> ${event.newLeaseId}"
+        }
       }
     }
   }

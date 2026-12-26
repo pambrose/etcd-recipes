@@ -23,8 +23,8 @@ import io.etcd.recipes.lock.DistributedSemaphore
 import io.etcd.recipes.lock.withPermit
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlin.concurrent.atomics.AtomicInt
-import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.concurrent.atomics.minusAssign
 import kotlin.concurrent.thread
 
 /**
@@ -47,7 +47,7 @@ fun main() {
               val now = inFlight.incrementAndFetch()
               logger.info { "Worker $worker holds a permit ($now of 2 in flight)" }
               Thread.sleep(500)
-              inFlight.decrementAndFetch()
+              inFlight -= 1
             }
           }
         }

@@ -354,8 +354,9 @@ class DistributedMutex
   }
 
   private fun releaseHold(data: LockData) {
-    // The hold is over: a fatal event for its lease from now on is stale
-    data.attempt.phase.compareAndSet(Phase.HOLDING, Phase.DEAD)
+    // The hold is over: a fatal event for its lease from now on is stale. A failed swap
+    // means it was already DEAD.
+    val _ = data.attempt.phase.compareAndSet(Phase.HOLDING, Phase.DEAD)
     resilience.metrics.recordLockHold(lockPath, data.acquiredAt.elapsedNow())
     // Prompt FIFO handoff via the unlock RPC; the revoke below is belt-and-braces
     // (it deletes the ownership key even if the unlock RPC failed).

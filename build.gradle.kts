@@ -119,6 +119,14 @@ subprojects {
         }
     }
 
+    // Kotlin 2.5 turned the unused-return-value checker on by default. Tests often drop results on
+    // purpose (a counter bumped from a thread, a runCatching around cleanup), so it runs on main only.
+    tasks.named<KotlinCompile>("compileTestKotlin") {
+        compilerOptions {
+            freeCompilerArgs.add("-Xreturn-value-checker=disable")
+        }
+    }
+
     tasks.named<Test>("test") {
         useJUnitPlatform()
         // Backstop for a hang no bounded wait covers (the test helpers fail a stuck latch

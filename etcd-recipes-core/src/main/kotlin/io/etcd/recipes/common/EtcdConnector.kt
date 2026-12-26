@@ -31,7 +31,7 @@ import java.util.concurrent.RejectedExecutionException
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.AtomicReference
-import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.concurrent.atomics.plusAssign
 
 open class EtcdConnector(
   protected val client: Client,
@@ -127,7 +127,7 @@ open class EtcdConnector(
     synchronized(list) {
       if (list.size >= MAX_RECORDED_EXCEPTIONS) {
         list.removeAt(0)
-        droppedExceptions.incrementAndFetch()
+        droppedExceptions += 1L
       }
       list += throwable
     }

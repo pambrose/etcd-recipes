@@ -474,8 +474,8 @@ constructor(
     if (userExecutor == null) (executor as ExecutorService).shutdown()
   }
 
-  @Throws(EtcdRecipeException::class)
   // internal (not private) so lease-cleanup behavior can be unit-tested directly.
+  @Throws(EtcdRecipeException::class)
   internal fun advertiseParticipation() {
     val path = ElectionPaths.participantKey(electionPath, clientId)
 
@@ -530,18 +530,26 @@ constructor(
     withRecipeLoggingContext {
       reportLeaseEvent(event)
       when (event) {
-        is LeaseEvent.Suspended -> recordException(event.cause)
+        is LeaseEvent.Suspended -> {
+          recordException(event.cause)
+        }
 
-        is LeaseEvent.Expired -> recordException(
-          event.cause ?: EtcdRecipeRuntimeException("Participation lease for $clientId expired; healing"),
-        )
+        is LeaseEvent.Expired -> {
+          recordException(
+            event.cause ?: EtcdRecipeRuntimeException("Participation lease for $clientId expired; healing"),
+          )
+        }
 
-        is LeaseEvent.Failed -> recordException(
-          event.cause ?: EtcdRecipeRuntimeException("Participation lease healing for $clientId abandoned"),
-        )
+        is LeaseEvent.Failed -> {
+          recordException(
+            event.cause ?: EtcdRecipeRuntimeException("Participation lease healing for $clientId abandoned"),
+          )
+        }
 
-        is LeaseEvent.Restored -> logger.info {
-          "Participation lease for $clientId healed: ${event.oldLeaseId} -> ${event.newLeaseId}"
+        is LeaseEvent.Restored -> {
+          logger.info {
+            "Participation lease for $clientId healed: ${event.oldLeaseId} -> ${event.newLeaseId}"
+          }
         }
       }
     }

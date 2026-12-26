@@ -252,7 +252,7 @@ class LeaderLatch
     override fun doClose() {
       synchronized(stateLock) {
         closing.store(true)
-        currentSelector.load()?.let { runCatching { it.close() } } // unblocks the worker's park
+        currentSelector.load()?.let { val _ = runCatching { it.close() } } // unblocks the worker's park
       }
       worker?.let { w ->
         w.join(closeJoinTimeout.inWholeMilliseconds)
@@ -265,7 +265,7 @@ class LeaderLatch
       }
       leadershipMonitor.set(false)
       notifyExecutor.shutdown() // graceful: a queued notLeader still runs
-      runCatching { notifyExecutor.awaitTermination(5, TimeUnit.SECONDS) }
+      val _ = runCatching { notifyExecutor.awaitTermination(5, TimeUnit.SECONDS) }
     }
 
     companion object {
