@@ -7,30 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed (CI)
-
-- Coverage uploads authenticate to Codecov with GitHub's OIDC token instead of a stored
-  upload token. They run in their own job, so the job that runs the build can't request one.
-
-## [0.13.1] - 2026-11-30
+## [0.13.1] - 2026-12-26
 
 A maintenance release: newer dependencies and a stricter build, with no change to the
 library's behavior or public API. The new ABI check compares every published module with
-reference dumps taken from the 0.13.0 sources, and none of them has changed.
+reference dumps taken from the 0.13.0 sources, and none of them has changed. Kotlin callers
+now need Kotlin 2.4 or newer.
 
 ### Changed (dependencies)
 
-- `etcd-recipes-core` is built with Kotlin 2.4.21 (from 2.4.20). Its API brings jetcd
-  0.8.8 (from 0.8.7) and kotlinx-serialization 1.13.0 (from 1.11.0); at runtime it uses
-  Guava 33.8.0 (from 33.7.1), common-utils 5.4.0 (from 5.1.0), and kotlin-logging 8.0.7
-  (from 8.0.4).
-- The satellites track Spring Boot 4.2.0 (from 4.1.1), Micrometer 1.18.0 (from 1.17.1),
-  Jackson 2.23.0 (from 2.22.3), and Ktor 3.6.2 (from 3.6.0). Each is an `api` dependency
+- The library is built with Kotlin 2.5.0 (from 2.4.20), so Kotlin callers need Kotlin 2.4
+  or newer (from 2.3): a Kotlin compiler reads metadata at most one minor version ahead.
+  Java callers are unaffected.
+- `etcd-recipes-core`'s API brings jetcd 0.8.8 (from 0.8.7) and kotlinx-serialization
+  1.13.0 (from 1.11.0); at runtime it uses Guava 33.8.0 (from 33.7.1), common-utils 6.1.0
+  (from 5.1.0), and kotlin-logging 8.0.7 (from 8.0.4).
+- `etcd-recipes-core` aligns Netty on 4.2.16.Final, for Gradle and Maven builds. jetcd 0.8.8
+  asks for Netty 4.2 through gRPC and 4.1 through Vert.x, which otherwise puts two versions
+  of the same classes on the classpath.
+- The satellites track Spring Boot 4.2.1 (from 4.1.1), Micrometer 1.18.1 (from 1.17.1),
+  Jackson 2.23.1 (from 2.22.3), and Ktor 3.6.3 (from 3.6.0). Each is an `api` dependency
   of its own module, so it reaches your classpath at that version unless your build
   manages another, as a Spring Boot BOM does; the core artifact still pulls in none of
   them.
-- The examples and tests use Logback 1.6.8 (from 1.6.4), Kotest 6.2.7 (from 6.2.5), MockK
+- The examples and tests use Logback 1.6.10 (from 1.6.4), Kotest 6.3.0 (from 6.2.5), MockK
   1.14.12 (from 1.14.11), and Lincheck 4.0 (from 3.7).
+
+### Changed
+
+- `transaction` and `awaitTransaction` commit the `Txn` their lambda returns rather than the
+  one they passed to it. jetcd's builder returns itself, so existing transactions behave as
+  before.
 
 ### Added (build)
 
@@ -41,9 +48,11 @@ reference dumps taken from the 0.13.0 sources, and none of them has changed.
 
 ### Changed (build)
 
-- Gradle 9.9.3 (from 9.8.0), Dokka 2.3.0 (from 2.2.0), detekt 2.0.0-alpha.7 (from
-  2.0.0-alpha.6), and the versions plugin 0.67.0 (from 0.64.0). The documentation site's
-  Python dependencies are refreshed.
+- Gradle 9.9.4 (from 9.8.0), Dokka 2.3.1 (from 2.2.0), detekt 2.0.0-alpha.7 (from
+  2.0.0-alpha.6), kotlinter 6.0.0 (from 5.7.0), and the versions plugin 0.67.0 (from
+  0.64.0). The documentation site's Python dependencies are refreshed.
+- Kotlin 2.5's unused-return-value checker, on by default, covers the main sources and is
+  off for test sources, which often drop results on purpose.
 - `make versions` lists only the dependencies with newer versions, plus any it could not
   check; `make versions-all` prints the full report, up-to-date dependencies included. The
   Gradle daemon's heap is 4 GB (from 2 GB).
@@ -56,6 +65,8 @@ reference dumps taken from the 0.13.0 sources, and none of them has changed.
 
 ### Changed (CI)
 
+- Coverage uploads authenticate to Codecov with GitHub's OIDC token instead of a stored
+  upload token. They run in their own job, so the job that runs the build can't request one.
 - CI's full test run on master leaves out the Lincheck model checks (`-PskipLincheck`).
   They're CPU-heavy, and on a 2-core runner they pushed the suite past its 40-minute
   timeout. They still run locally with `make tests` and `make tests-tc`.

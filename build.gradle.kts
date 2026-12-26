@@ -3,7 +3,9 @@ import com.vanniktech.maven.publish.JavadocJar
 import com.vanniktech.maven.publish.SourcesJar
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.gradle.api.tasks.testing.logging.TestLogEvent
+import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
+import org.jetbrains.kotlin.gradle.dsl.ReturnValueCheckerMode
 import org.jetbrains.kotlin.gradle.dsl.abi.ExperimentalAbiValidation
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
@@ -105,11 +107,13 @@ subprojects {
 
     configure<KotlinJvmProjectExtension> {
         jvmToolchain(rootProject.libs.versions.jvm.get().toInt())
+        // On by default since Kotlin 2.5. Tests often drop results on purpose, so main only.
+        @OptIn(ExperimentalKotlinGradlePluginApi::class)
+        returnValueCheckerModeForTests.set(ReturnValueCheckerMode.Disabled)
     }
 
     tasks.withType<KotlinCompile>().configureEach {
         compilerOptions {
-            // freeCompilerArgs.add("-Xreturn-value-checker=check")
             freeCompilerArgs.add("-Xcollection-literals")
             listOf(
                 "kotlin.time.ExperimentalTime",

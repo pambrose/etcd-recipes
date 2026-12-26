@@ -207,7 +207,7 @@ constructor(
       }
       holds.remove(me)
       // The hold is over: a fatal event for its lease from now on is stale
-      data.attempt.phase.compareAndSet(Phase.HOLDING, Phase.DEAD)
+      data.attempt.phase.store(Phase.DEAD)
       resilience.metrics.recordLockHold(lockPath, data.acquiredAt.elapsedNow())
       data.lease.close() // revoke (retried) deletes the entry, waking successors
       return true

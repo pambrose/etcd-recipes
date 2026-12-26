@@ -33,8 +33,5 @@ suspend fun Client.awaitTransaction(
   suspendAwaitRpc(
     rpc,
     "transaction",
-    kvClient.txn().run {
-      receiver()
-      commit()
-    },
+    kvClient.txn().receiver().commit(),
   )

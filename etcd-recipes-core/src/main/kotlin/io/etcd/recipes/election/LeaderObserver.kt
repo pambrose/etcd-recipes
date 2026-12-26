@@ -119,6 +119,14 @@ constructor(
   private fun readLeader(): String? =
     client.getValue(leaderKey, resilience.rpc)?.asString?.let { ElectionPaths.stripLeaderClientId(it) }
 
+  // A listener that throws from onError must not keep the others from hearing about it
+  private fun notifyError(
+    listener: LeaderListener,
+    e: Throwable,
+  ) {
+    val _ = runCatching { listener.onError(e) }
+  }
+
   @Suppress("TooGenericExceptionCaught")
   private fun setLeader(name: String) {
     currentLeaderRef.store(name)
@@ -127,7 +135,7 @@ constructor(
         listener.takeLeadership(name)
       } catch (e: Throwable) {
         logger.error(e) { "Exception in LeaderObserver takeLeadership" }
-        runCatching { listener.onError(e) }
+        notifyError(listener, e)
         recordException(e)
       }
     }
@@ -141,7 +149,7 @@ constructor(
         listener.relinquishLeadership()
       } catch (e: Throwable) {
         logger.error(e) { "Exception in LeaderObserver relinquishLeadership" }
-        runCatching { listener.onError(e) }
+        notifyError(listener, e)
         recordException(e)
       }
     }
@@ -165,7 +173,7 @@ constructor(
             } catch (e: Throwable) {
               logger.error(e) { "Re-reading $leaderKey after watch recovery failed" }
               recordException(e)
-              listeners.forEach { listener -> runCatching { listener.onError(e) } }
+              listeners.forEach { listener -> notifyError(listener, e) }
               return
             }
           if (leader != null) setLeader(leader) else clearLeader()
@@ -174,9 +182,7 @@ constructor(
 
       is WatchRecoveryEvent.Failed -> {
         listeners.forEach { listener ->
-          runCatching {
-            listener.onError(event.cause ?: EtcdRecipeRuntimeException("Leader watch on $electionPath abandoned"))
-          }
+          notifyError(listener, event.cause ?: EtcdRecipeRuntimeException("Leader watch on $electionPath abandoned"))
         }
       }
 

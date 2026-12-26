@@ -30,8 +30,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlin.concurrent.atomics.AtomicInt
-import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.concurrent.atomics.minusAssign
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
@@ -69,7 +69,7 @@ fun main() {
                 val now = inFlight.incrementAndFetch()
                 logger.info { "Worker $id holds a permit ($now of 2 in flight)" }
                 delay(150.milliseconds)
-                inFlight.decrementAndFetch()
+                inFlight -= 1
               }
             }
           }

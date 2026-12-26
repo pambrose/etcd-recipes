@@ -1,31 +1,33 @@
 [versions]
 # Build infrastructure
-gradle-wrapper = "9.9.3"
+gradle-wrapper = "9.9.4"
 jvm = "17"
 
 # Kotlin language and runtime
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 coroutines = "1.11.0"
 serialization = "1.13.0"
 
 # Main library
 jetcd = "0.8.8"
+# The Netty release grpc-netty asks for (jetcd brings in both); see etcd-recipes-core/build.gradle.kts
+netty = "4.2.16.Final"
 
 # Runtime libraries
-common-utils = "5.4.0"
+common-utils = "6.1.0"
 guava = "33.8.0-jre"
 kotlin-logging = "8.0.7"
-logback = "1.6.8"
+logback = "1.6.10"
 
 # Optional integration bindings (each used by a single satellite module)
-jackson = "2.23.0"
-ktor = "3.6.2"
-micrometer = "1.18.0"
-spring-boot = "4.2.0"
+jackson = "2.23.1"
+ktor = "3.6.3"
+micrometer = "1.18.1"
+spring-boot = "4.2.1"
 
 # Testing
 junit = "6.1.3"
-kotest = "6.2.7"
+kotest = "6.3.0"
 lincheck = "4.0"
 mockk = "1.14.12"
 testcontainers = "2.0.5"
@@ -33,8 +35,8 @@ testcontainers = "2.0.5"
 # Build tooling plugins
 ben-manes-versions = "0.67.0"
 detekt = "2.0.0-alpha.7"
-dokka = "2.3.0"
-kotlinter = "5.7.0"
+dokka = "2.3.1"
+kotlinter = "6.0.0"
 kover = "0.9.11"
 maven-publish = "0.37.0"
 shadow = "9.6.1"
@@ -42,6 +44,9 @@ shadow = "9.6.1"
 [libraries]
 # Main library
 jetcd-core = { module = "io.etcd:jetcd-core", version.ref = "jetcd" }
+netty-bom = { module = "io.netty:netty-bom", version.ref = "netty" }
+netty-codec-http2 = { module = "io.netty:netty-codec-http2", version.ref = "netty" }
+netty-resolver-dns = { module = "io.netty:netty-resolver-dns", version.ref = "netty" }
 
 # Runtime
 common-utils-core = { module = "com.pambrose.common-utils:core-utils", version.ref = "common-utils" }

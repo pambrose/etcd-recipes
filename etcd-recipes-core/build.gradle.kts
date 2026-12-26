@@ -7,6 +7,15 @@ dependencies {
   api(libs.kotlinx.serialization.json)
   api(libs.kotlinx.coroutines.core)
 
+  // jetcd 0.8.8 mixes two Netty lines: its gRPC wants 4.2 and its Vert.x wants 4.1. Netty 4.2
+  // moved netty-codec's classes to new artifacts, so without this the 4.1 netty-codec stays on
+  // the classpath beside them, with different versions of the same classes. The BOM aligns Gradle
+  // consumers. Maven ignores a dependency's BOM but takes the version nearest the root, so the
+  // two modules below, whose own dependencies cover the rest, align Maven consumers.
+  api(platform(libs.netty.bom))
+  runtimeOnly(libs.netty.codec.http2)
+  runtimeOnly(libs.netty.resolver.dns)
+
   implementation(libs.guava)
   implementation(libs.common.utils.core)
   implementation(libs.common.utils.guava)

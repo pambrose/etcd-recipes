@@ -21,6 +21,7 @@ package io.etcd.recipes.common
 import com.pambrose.common.concurrent.BooleanMonitor
 import com.pambrose.common.util.randomId
 import io.etcd.jetcd.Client
+import io.github.oshai.kotlinlogging.KLogger
 import io.github.oshai.kotlinlogging.KotlinLogging
 import org.slf4j.MDC
 import java.io.Closeable
@@ -31,7 +32,7 @@ import java.util.concurrent.RejectedExecutionException
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.AtomicReference
-import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.concurrent.atomics.plusAssign
 
 open class EtcdConnector(
   protected val client: Client,
@@ -127,7 +128,7 @@ open class EtcdConnector(
     synchronized(list) {
       if (list.size >= MAX_RECORDED_EXCEPTIONS) {
         list.removeAt(0)
-        droppedExceptions.incrementAndFetch()
+        droppedExceptions += 1L
       }
       list += throwable
     }
@@ -256,6 +257,38 @@ open class EtcdConnector(
       is LeaseEvent.Expired -> transitionTo(ConnectionState.LOST)
       is LeaseEvent.Restored -> transitionTo(ConnectionState.RECONNECTED)
       is LeaseEvent.Failed -> transitionTo(ConnectionState.LOST, forGood = true)
+    }
+  }
+
+  /**
+   * [reportLeaseEvent] for a self-healing lease, plus its trouble on [exceptions] and its heals
+   * in [recipeLogger]. [kind] and [target] name the lease in the messages.
+   */
+  internal fun recordLeaseEvent(
+    event: LeaseEvent,
+    kind: String,
+    target: String,
+    recipeLogger: KLogger,
+  ) {
+    withRecipeLoggingContext {
+      reportLeaseEvent(event)
+      when (event) {
+        is LeaseEvent.Suspended -> {
+          recordException(event.cause)
+        }
+
+        is LeaseEvent.Expired -> {
+          recordException(event.cause ?: EtcdRecipeRuntimeException("$kind lease for $target expired; healing"))
+        }
+
+        is LeaseEvent.Failed -> {
+          recordException(event.cause ?: EtcdRecipeRuntimeException("$kind lease healing for $target abandoned"))
+        }
+
+        is LeaseEvent.Restored -> {
+          recipeLogger.info { "$kind lease for $target healed: ${event.oldLeaseId} -> ${event.newLeaseId}" }
+        }
+      }
     }
   }
 
