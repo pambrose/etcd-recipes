@@ -26,9 +26,7 @@ keychain instead of `~/.gradle/gradle.properties`.
 ### Upgrading
 
 Kotlin callers need Kotlin 2.4 or newer (from 2.3), because the library is now built with
-Kotlin 2.5. Maven builds should import `io.netty:netty-bom:4.2.16.Final` in their
-`dependencyManagement`: jetcd 0.8.8 otherwise mixes Netty 4.1 and 4.2, and Maven, unlike
-Gradle, doesn't take the alignment from the library.
+Kotlin 2.5.
 
 No code changes are needed. The Spring Boot starter is now built against Spring Boot 4.2
 (from 4.1) and the Micrometer module against Micrometer 1.18 (from 1.17); each brings that

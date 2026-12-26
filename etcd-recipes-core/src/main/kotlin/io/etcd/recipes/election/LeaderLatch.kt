@@ -252,7 +252,7 @@ class LeaderLatch
     override fun doClose() {
       synchronized(stateLock) {
         closing.store(true)
-        currentSelector.load()?.let { val _ = runCatching { it.close() } } // unblocks the worker's park
+        val _ = runCatching { currentSelector.load()?.close() } // unblocks the worker's park
       }
       worker?.let { w ->
         w.join(closeJoinTimeout.inWholeMilliseconds)

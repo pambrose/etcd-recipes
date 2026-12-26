@@ -504,7 +504,7 @@ constructor(
         client.selfHealingKeepAlive(
           leaseTtlSecs.seconds,
           resilience.lease,
-          leaseListener = { event -> onParticipationLeaseEvent(event) },
+          leaseListener = { event -> recordLeaseEvent(event, "Participation", clientId, logger) },
           rpc = resilience.rpc,
         ) { lease ->
           client.transaction(resilience.rpc) {
@@ -524,35 +524,6 @@ constructor(
     // (#7) so the participant key is evicted on relinquish instead of lingering
     // until TTL (which is what forces the pre-CAS wait loop above).
     healer.use { terminateKeepAlive.waitUntilTrue() }
-  }
-
-  private fun onParticipationLeaseEvent(event: LeaseEvent) {
-    withRecipeLoggingContext {
-      reportLeaseEvent(event)
-      when (event) {
-        is LeaseEvent.Suspended -> {
-          recordException(event.cause)
-        }
-
-        is LeaseEvent.Expired -> {
-          recordException(
-            event.cause ?: EtcdRecipeRuntimeException("Participation lease for $clientId expired; healing"),
-          )
-        }
-
-        is LeaseEvent.Failed -> {
-          recordException(
-            event.cause ?: EtcdRecipeRuntimeException("Participation lease healing for $clientId abandoned"),
-          )
-        }
-
-        is LeaseEvent.Restored -> {
-          logger.info {
-            "Participation lease for $clientId healed: ${event.oldLeaseId} -> ${event.newLeaseId}"
-          }
-        }
-      }
-    }
   }
 
   // Phase 1: the leader-key CAS. Returns the lease this node now leads under, or null when

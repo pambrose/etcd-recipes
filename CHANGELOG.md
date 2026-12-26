@@ -22,11 +22,9 @@ now need Kotlin 2.4 or newer.
 - `etcd-recipes-core`'s API brings jetcd 0.8.8 (from 0.8.7) and kotlinx-serialization
   1.13.0 (from 1.11.0); at runtime it uses Guava 33.8.0 (from 33.7.1), common-utils 6.1.0
   (from 5.1.0), and kotlin-logging 8.0.7 (from 8.0.4).
-- `etcd-recipes-core` imports Netty's BOM, 4.2.16.Final. jetcd 0.8.8 asks for Netty 4.2
-  through gRPC and 4.1 through Vert.x, which otherwise puts two versions of the same
-  classes on the classpath. Gradle builds get the alignment from the published module.
-  Maven doesn't apply a dependency's BOM, so Maven builds should import
-  `io.netty:netty-bom:4.2.16.Final` in their own `dependencyManagement`.
+- `etcd-recipes-core` aligns Netty on 4.2.16.Final, for Gradle and Maven builds. jetcd 0.8.8
+  asks for Netty 4.2 through gRPC and 4.1 through Vert.x, which otherwise puts two versions
+  of the same classes on the classpath.
 - The satellites track Spring Boot 4.2.1 (from 4.1.1), Micrometer 1.18.1 (from 1.17.1),
   Jackson 2.23.1 (from 2.22.3), and Ktor 3.6.3 (from 3.6.0). Each is an `api` dependency
   of its own module, so it reaches your classpath at that version unless your build

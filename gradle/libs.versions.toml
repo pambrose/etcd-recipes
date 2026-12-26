@@ -45,6 +45,8 @@ shadow = "9.6.1"
 # Main library
 jetcd-core = { module = "io.etcd:jetcd-core", version.ref = "jetcd" }
 netty-bom = { module = "io.netty:netty-bom", version.ref = "netty" }
+netty-codec-http2 = { module = "io.netty:netty-codec-http2", version.ref = "netty" }
+netty-resolver-dns = { module = "io.netty:netty-resolver-dns", version.ref = "netty" }
 
 # Runtime
 common-utils-core = { module = "com.pambrose.common-utils:core-utils", version.ref = "common-utils" }

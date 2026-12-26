@@ -33,7 +33,6 @@ import io.etcd.recipes.common.EstablishDeclinedException
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeException
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
-import io.etcd.recipes.common.LeaseEvent
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.SelfHealingKeepAlive
 import io.etcd.recipes.common.WatchRecoveryEvent
@@ -250,7 +249,7 @@ constructor(
             client.selfHealingKeepAlive(
               leaseTtlSecs.seconds,
               resilience.lease,
-              leaseListener = { event -> onWaiterLeaseEvent(event) },
+              leaseListener = { event -> recordLeaseEvent(event, "Waiter", barrierPath, logger) },
               rpc = resilience.rpc,
             ) { lease ->
               if (keepAliveClosed.get()) {
@@ -390,37 +389,6 @@ constructor(
 
   override fun doClose() {
     activeWaiters.forEach { cancelWait -> cancelWait() }
-  }
-
-  // Record lease trouble on the exceptions list, drive connection state, and log
-  // healing outcomes.
-  private fun onWaiterLeaseEvent(event: LeaseEvent) {
-    withRecipeLoggingContext {
-      reportLeaseEvent(event)
-      when (event) {
-        is LeaseEvent.Suspended -> {
-          recordException(event.cause)
-        }
-
-        is LeaseEvent.Expired -> {
-          recordException(
-            event.cause ?: EtcdRecipeRuntimeException("Waiter lease for $barrierPath expired; healing"),
-          )
-        }
-
-        is LeaseEvent.Failed -> {
-          recordException(
-            event.cause ?: EtcdRecipeRuntimeException("Waiter lease healing for $barrierPath abandoned"),
-          )
-        }
-
-        is LeaseEvent.Restored -> {
-          logger.info {
-            "Waiter lease for $barrierPath healed: ${event.oldLeaseId} -> ${event.newLeaseId}"
-          }
-        }
-      }
-    }
   }
 
   companion object {
