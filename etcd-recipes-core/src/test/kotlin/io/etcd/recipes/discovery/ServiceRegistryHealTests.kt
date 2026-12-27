@@ -28,6 +28,7 @@ import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.recipes.common.LeaseEvent
+import io.etcd.recipes.common.leaseNotFound
 import io.etcd.recipes.common.pollUntil
 import io.grpc.stub.StreamObserver
 import io.kotest.core.spec.style.StringSpec
@@ -72,6 +73,7 @@ class ServiceRegistryHealTests : StringSpec() {
               observers += secondArg<StreamObserver<LeaseKeepAliveResponse>>()
               mockk<CloseableClient>(relaxed = true)
             }
+            every { keepAliveOnce(any()) } returns CompletableFuture.failedFuture(leaseNotFound())
             every { revoke(any()) } returns CompletableFuture.completedFuture(mockk())
           }
         every { kvClient } returns

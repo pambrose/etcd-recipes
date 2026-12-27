@@ -40,13 +40,19 @@ internal fun RpcResilience.within(
 ): RpcResilience {
   if (deadline == null) return this
   val base = retryPolicy
-  // The RPC engine waits in whole milliseconds; the slack keeps an attempt that times out from
-  // ending a hair before the deadline it was sized to.
-  val remaining = (-deadline.elapsedNow() + TIMEOUT_SLACK).coerceAtLeast(minAttempt)
   return withBudget(
     { attempt, elapsed -> base.nextDelay(attempt, elapsed)?.takeIf { it < -deadline.elapsedNow() } },
-    operationTimeout = minOf(operationTimeout, remaining),
+    // Asked at the start of each attempt: a retry, or a later call under this budget, has less time
+    // than the first. The RPC engine waits in whole milliseconds; the slack keeps an attempt that
+    // times out from ending a hair before the deadline.
+    attemptLimit = { (-deadline.elapsedNow() + TIMEOUT_SLACK).coerceAtLeast(minAttempt) },
   )
+}
+
+/** This RPC budget for a call made on behalf of something that may end: once it [hasEnded], no retry starts. */
+internal fun RpcResilience.until(hasEnded: () -> Boolean): RpcResilience {
+  val base = retryPolicy
+  return withBudget({ attempt, elapsed -> if (hasEnded()) null else base.nextDelay(attempt, elapsed) })
 }
 
 /** This config with its RPC budget bounded by [deadline]; see [RpcResilience.within]. */
@@ -94,14 +100,14 @@ internal inline fun <T : Any> untilDeadline(
     if (deadline.hasPassed()) null else throw e
   }
 
-/** Waits for this latch, but not past [deadline]. */
-internal fun CountDownLatch.awaitUntil(deadline: ComparableTimeMark?) {
+/** Waits for this latch, but not past [deadline]; whether it was released. */
+internal fun CountDownLatch.awaitUntil(deadline: ComparableTimeMark?): Boolean {
   if (deadline == null) {
     await()
-  } else {
-    val remaining = -deadline.elapsedNow() // negative elapsed = time still left
-    if (remaining > Duration.ZERO) await(remaining.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+    return true
   }
+  val remaining = -deadline.elapsedNow() // negative elapsed = time still left
+  return await(remaining.inWholeNanoseconds, TimeUnit.NANOSECONDS) // doesn't wait when it's zero or less
 }
 
 /** Sleeps [pause], but not past [deadline]. */

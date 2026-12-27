@@ -18,6 +18,7 @@
 
 package io.etcd.recipes.common
 
+import io.etcd.jetcd.common.exception.ClosedClientException
 import io.etcd.jetcd.common.exception.ErrorCode
 import io.etcd.jetcd.common.exception.EtcdException
 import io.grpc.Status
@@ -26,6 +27,7 @@ import io.grpc.StatusRuntimeException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlin.time.Duration
@@ -64,7 +66,7 @@ internal fun <T> retryRpc(
     while (true) {
       attempt += 1
       try {
-        val result = op().awaitBounded(rpc) { throw it } // a timeout is a retriable failure
+        val result = op().awaitBounded(rpc) { e, _ -> throw e } // a timeout is a retriable failure
         failed = false
         return result
       } catch (e: InterruptedException) {
@@ -93,18 +95,17 @@ internal fun <T> retryRpc(
 // future and runs [onTimeout] (which must not return). No retry or metrics — pure await.
 private fun <T> CompletableFuture<T>.awaitBounded(
   rpc: RpcResilience,
-  onTimeout: (TimeoutException) -> Nothing,
-): T =
-  if (rpc.operationTimeout.isFinite()) {
-    try {
-      get(rpc.operationTimeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
-    } catch (e: TimeoutException) {
-      cancel(true)
-      onTimeout(e)
-    }
-  } else {
-    get()
+  onTimeout: (TimeoutException, Duration) -> Nothing,
+): T {
+  val timeout = rpc.attemptTimeout
+  if (!timeout.isFinite()) return get()
+  return try {
+    get(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+  } catch (e: TimeoutException) {
+    cancel(true)
+    onTimeout(e, timeout)
   }
+}
 
 // Restores the interrupt flag that catching InterruptedException cleared, so callers up
 // the stack still see it, and reports the interrupt the same way as any other failure.
@@ -121,6 +122,22 @@ private fun interrupted(
 private fun Throwable.unwrapped(): Throwable =
   if ((this is ExecutionException || this is CompletionException) && cause != null) cause!! else this
 
+// The statuses by which etcd, or the client, turns a call down without carrying it out. Any other
+// failure leaves that open: a proxy that resets a stream, say, gives CANCELLED or UNKNOWN to a
+// transaction that may have committed.
+private val REFUSAL_STATUSES =
+  setOf(
+    Status.Code.INVALID_ARGUMENT,
+    Status.Code.NOT_FOUND,
+    Status.Code.ALREADY_EXISTS,
+    Status.Code.PERMISSION_DENIED,
+    Status.Code.RESOURCE_EXHAUSTED,
+    Status.Code.FAILED_PRECONDITION,
+    Status.Code.OUT_OF_RANGE,
+    Status.Code.UNIMPLEMENTED,
+    Status.Code.UNAUTHENTICATED,
+  )
+
 /** This failure, then its cause, the cause's cause, and so on. */
 internal fun Throwable.causeChain(): Sequence<Throwable> = generateSequence(this) { it.cause.takeIf { c -> c !== it } }
 
@@ -132,6 +149,31 @@ internal fun Throwable.isRetriableRpcFailure(): Boolean =
       (t is StatusRuntimeException && t.status.code in RETRIABLE_STATUSES) ||
       (t is StatusException && t.status.code in RETRIABLE_STATUSES)
   }
+
+private fun Throwable.refusalStatus(): Status.Code? =
+  causeChain()
+    .mapNotNull { t ->
+      when (t) {
+        is EtcdException -> Status.Code.entries.find { it.name == t.errorCode.name }
+        is StatusRuntimeException -> t.status.code
+        is StatusException -> t.status.code
+        else -> null
+      }
+    }.firstOrNull { it in REFUSAL_STATUSES }
+
+/** Whether etcd turned the call down, so that it had no effect and won't have one later. */
+internal fun Throwable.isRefusal(): Boolean = refusalStatus() != null
+
+/** Whether etcd turned the call down and would again. (RESOURCE_EXHAUSTED may pass: "too many requests".) */
+internal fun Throwable.isLastingRefusal(): Boolean =
+  refusalStatus().let { it != null && it != Status.Code.RESOURCE_EXHAUSTED }
+
+/**
+ * Whether this failure means the client itself is closed, so no retry can succeed. Its watches and
+ * keep-alives then throw [ClosedClientException]; its other calls are rejected by jetcd's executor.
+ */
+internal fun Throwable.isClientClosed(): Boolean =
+  causeChain().any { it is ClosedClientException || it is RejectedExecutionException }
 
 /**
  * Blocks on [future] with the [RpcResilience.operationTimeout] applied but NO retry —
@@ -151,8 +193,8 @@ internal fun <T> awaitRpc(
   var failed = true
   try {
     val result =
-      future.awaitBounded(rpc) { e ->
-        throw EtcdRecipeRuntimeException("$opName timed out after ${rpc.operationTimeout}", e)
+      future.awaitBounded(rpc) { e, timeout ->
+        throw EtcdRecipeRuntimeException("$opName timed out after $timeout", e)
       }
     failed = false
     return result

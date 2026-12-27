@@ -43,11 +43,13 @@ import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldNotBeEmpty
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.types.shouldBeInstanceOf
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.seconds
 
@@ -63,7 +65,9 @@ import kotlin.time.Duration.Companion.seconds
  * - a typed listener that throws, or a child that can't be decoded, doesn't keep an
  *   event from the other typed listeners;
  * - an unprimed start watches from the moment it was called, so no later child is missed;
- * - `close()` returns when the start was rejected by its executor, and when there was none.
+ * - `close()` returns when the start was rejected by its executor, and when there was none, and
+ *   doesn't wait for an unprimed start that is stuck on an unreachable etcd;
+ * - a start that fails releases the threads waiting for it.
  */
 class PathChildrenCacheLifecycleTests : StringSpec() {
   private val base = "/cache/${javaClass.simpleName}"
@@ -241,6 +245,74 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
           withClue("the child created before the watch went live never reached the cache") {
             pollUntil(10.seconds) { cache.getCurrentData("early") != null } shouldBe true
           }
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "close() doesn't wait for an unprimed start that is stuck on an unreachable etcd" {
+      connectToEtcd(urls) { etcd ->
+        val client = HookedClient(etcd)
+        client.hangKv.store(true)
+        val cache = PathChildrenCache(client, "$base/close-while-starting")
+        val started = AtomicReference<Result<Any>?>(null)
+        thread(isDaemon = true) { started.store(runCatching { cache.start(waitOnStartComplete = false) }) }
+        pollUntil(10.seconds) { client.getOptions.isNotEmpty() } shouldBe true
+        val waited = AtomicReference<Result<Boolean>?>(null)
+        thread(isDaemon = true) { waited.store(runCatching { cache.waitOnStartComplete() }) }
+        Thread.sleep(300) // let it park
+
+        withClue("close() waited for the stuck start") { finishesWithin(10) { cache.close() } shouldBe true }
+        withClue("waitOnStartComplete() outlived close()") {
+          pollUntil(5.seconds) { waited.load() != null } shouldBe true
+        }
+        waited.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+        withClue("a start that hasn't finished reported ${started.load()}") { started.load() shouldBe null }
+        client.watchOptions.size shouldBe 0
+      }
+    }
+
+    "a cache closed during its unprimed start sets up no watch" {
+      connectToEtcd(urls) { etcd ->
+        val client = HookedClient(etcd)
+        val cache = PathChildrenCache(client, "$base/closed-mid-start")
+        client.afterGet.store { finishesWithin(10) { cache.close() } shouldBe true }
+        shouldThrow<EtcdRecipeRuntimeException> { cache.start() }
+        withClue("a closed cache is watching") { client.watchOptions.size shouldBe 0 }
+      }
+    }
+
+    "a failed unprimed start releases its waiters, and the cache can be started again" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/failed-unprimed"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        PathChildrenCache(client, path).use { cache ->
+          val reading = CountDownLatch(1)
+          val fail = CountDownLatch(1)
+          client.beforeGet.store {
+            reading.countDown()
+            fail.await()
+            throw denied()
+          }
+          val started = AtomicReference<Result<Any>?>(null)
+          thread(isDaemon = true) { started.store(runCatching { cache.start() }) }
+          reading.await(10, TimeUnit.SECONDS) shouldBe true
+          val waited = AtomicReference<Result<Boolean>?>(null)
+          thread(isDaemon = true) { waited.store(runCatching { cache.waitOnStartComplete() }) }
+          Thread.sleep(300) // let it park
+          fail.countDown()
+          withClue("waitOnStartComplete() stayed parked after the start it waited for failed") {
+            pollUntil(10.seconds) { waited.load() != null } shouldBe true
+          }
+          waited.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+          pollUntil(10.seconds) { started.load() != null } shouldBe true
+          started.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+
+          cache.start()
+          etcd.putValue("$path/a", "1")
+          pollUntil(10.seconds) { cache.getCurrentData("a") != null } shouldBe true
+          cache.waitOnStartComplete(1.seconds) shouldBe true
         }
         etcd.deleteChildren(path)
       }

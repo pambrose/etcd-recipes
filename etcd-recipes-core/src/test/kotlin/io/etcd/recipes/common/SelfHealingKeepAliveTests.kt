@@ -20,8 +20,6 @@ package io.etcd.recipes.common
 
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.Lease
-import io.etcd.jetcd.common.exception.ErrorCode
-import io.etcd.jetcd.common.exception.EtcdExceptionFactory
 import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.support.CloseableClient
@@ -29,6 +27,7 @@ import io.grpc.Status
 import io.grpc.StatusRuntimeException
 import io.grpc.stub.StreamObserver
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.shouldBe
@@ -80,6 +79,7 @@ class SelfHealingKeepAliveTests : StringSpec() {
           observers += secondArg<StreamObserver<LeaseKeepAliveResponse>>()
           mockk<CloseableClient>(relaxed = true).also { registrations += it }
         }
+        every { keepAliveOnce(any()) } returns CompletableFuture.failedFuture(leaseNotFound())
         every { revoke(any()) } returns CompletableFuture.completedFuture(mockk())
       }
 
@@ -87,9 +87,6 @@ class SelfHealingKeepAliveTests : StringSpec() {
   }
 
   private fun quickHeals() = LeaseResilience(RetryPolicy.bounded(maxAttempts = 5, delay = 10.milliseconds))
-
-  private fun leaseNotFound() =
-    EtcdExceptionFactory.newEtcdException(ErrorCode.NOT_FOUND, "etcdserver: requested lease not found")
 
   init {
     "the first renewal after a transient error reports the lease restored" {
@@ -330,6 +327,27 @@ class SelfHealingKeepAliveTests : StringSpec() {
         healer.currentLeaseId shouldBe 100L
         verify(exactly = 0) { mocks.lease.grant(any(), any(), any()) }
       }
+    }
+
+    "only a refusal that would never change counts as a lease that is gone" {
+      fun healedLeaseAfter(status: Status): Long {
+        val mocks = HealMocks()
+        val failed = CompletableFuture.failedFuture<LeaseKeepAliveResponse>(StatusRuntimeException(status))
+        val alive = CompletableFuture.completedFuture(mockk<LeaseKeepAliveResponse> { every { ttl } returns 2L })
+        every { mocks.lease.keepAliveOnce(100L) } returnsMany listOf(failed, alive)
+        val events = CopyOnWriteArrayList<LeaseEvent>()
+        return mocks.client.selfHealingKeepAlive(2.seconds, quickHeals(), { events += it }) { true }.use { healer ->
+          mocks.observers.first().onCompleted()
+          pollUntil(10.seconds) { events.any { it is LeaseEvent.Restored } } shouldBe true
+          healer.currentLeaseId
+        }
+      }
+      listOf(Status.CANCELLED, Status.UNKNOWN, Status.ABORTED, Status.RESOURCE_EXHAUSTED).forEach { status ->
+        withClue("${status.code} doesn't say the lease is gone, yet it was replaced") {
+          healedLeaseAfter(status) shouldBe 100L
+        }
+      }
+      withClue("the right to renew it is gone for good") { healedLeaseAfter(Status.PERMISSION_DENIED) shouldBe 101L }
     }
   }
 }

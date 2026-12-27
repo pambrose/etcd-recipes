@@ -178,6 +178,29 @@ class QueueWatchRecoveryTests : StringSpec() {
       }
     }
 
+    "a failed re-poll after a reconnect that lost nothing doesn't fail the dequeue" {
+      // Recovery is disabled, but jetcd resumes the watch by itself. GETs #1 and #2 see an empty
+      // queue, #3 (the re-poll after the reconnect) fails, later ones see the item.
+      val mocks = QueueMocks(emptyGets = 2, failedGets = [3])
+      val outcome = AtomicReference<Result<ByteSequence>?>(null)
+
+      DistributedQueue(mocks.client, "/queue/recovery", ResilienceConfig.DISABLED).use { queue ->
+        val worker = thread(isDaemon = true) { outcome.store(runCatching { queue.dequeue() }) }
+        pollUntil(5.seconds) { mocks.listeners.size == 1 } shouldBe true
+        mocks.listeners.first().onError(RuntimeException("connection reset"))
+        mocks.listeners.first().onNext(
+          mockk {
+            every { isCreatedNotify } returns false
+            every { header } returns mockk { every { revision } returns QueueMocks.OBSERVED_REV + 5 }
+            every { events } returns emptyList()
+          },
+        )
+        pollUntil(10.seconds) { outcome.load() != null } shouldBe true
+        outcome.load()!!.getOrThrow().asString shouldBe "hello"
+        worker.join(5_000)
+      }
+    }
+
     "parked dequeue fails fast when watch recovery is abandoned" {
       // Queue stays empty forever and recovery is disabled: the dequeue must
       // surface an error instead of parking forever.

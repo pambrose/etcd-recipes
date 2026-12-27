@@ -53,6 +53,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -65,8 +66,9 @@ import kotlin.time.Duration.Companion.seconds
  * - the façade doesn't keep closed caches and providers, `queryForNames()` returns service
  *   names, an unstarted cache closes quietly, and a cache's own start worker doesn't keep
  *   the JVM alive;
- * - the façade reports a registration it lost, a disabled instance gets no traffic, and a
- *   malformed instance fails a lookup with the exception the lookup declares.
+ * - the façade reports a registration it lost until it is registered again or removed, a
+ *   disabled instance gets no traffic, and a malformed instance fails a lookup with the
+ *   exception the lookup declares.
  */
 class DiscoveryRobustnessTests : StringSpec() {
   private val base = "/discovery/${javaClass.simpleName}"
@@ -287,6 +289,61 @@ class DiscoveryRobustnessTests : StringSpec() {
           }
           sd.isHealthy() shouldBe false
           pollUntil(5.seconds) { sd.hasExceptions } shouldBe true
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "the façade is healthy again once every lost registration was replaced or removed" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/recovered-registration"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        client.stallKeepAlives.store(true)
+        val resilience = ResilienceConfig(lease = LeaseResilience.DISABLED)
+        ServiceDiscovery(client, path, resilienceConfig = resilience).use { sd ->
+          val replaced = serviceInstance("svc", "replaced")
+          val removed = serviceInstance("svc", "removed")
+          sd.registerService(replaced)
+          sd.registerService(removed)
+          client.stalledKeepAlives.forEach { it.onCompleted() } // both leases ran out unrenewed
+          pollUntil(10.seconds) { sd.connectionState == ConnectionState.LOST } shouldBe true
+          val states = CopyOnWriteArrayList<ConnectionState>()
+          sd.addConnectionStateListener { state, _ -> states += state }
+
+          client.stallKeepAlives.store(false)
+          pollUntil(15.seconds) { sd.queryForInstances("svc").isEmpty() } shouldBe true
+          sd.registerService(replaced)
+          Thread.sleep(500)
+          withClue("the other registration is still lost") { sd.isHealthy() shouldBe false }
+
+          sd.unregisterService(removed)
+          withClue("no registration is lost any more, yet the façade reports ${sd.connectionState}") {
+            pollUntil(10.seconds) { sd.isHealthy() } shouldBe true
+          }
+          sd.queryForInstances("svc") shouldBe listOf(replaced)
+          states shouldBe listOf(ConnectionState.RECONNECTED)
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "unregistering a service whose lease is still being healed ends the trouble it reported" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/unregistered-while-healing"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        client.stallKeepAlives.store(true)
+        val resilience = ResilienceConfig(lease = LeaseResilience(RetryPolicy { _, _ -> 1.minutes }))
+        ServiceDiscovery(client, path, resilienceConfig = resilience).use { sd ->
+          val service = serviceInstance("svc", "healing")
+          sd.registerService(service)
+          client.stalledKeepAlives.single().onCompleted()
+          pollUntil(10.seconds) { sd.connectionState == ConnectionState.LOST } shouldBe true
+          sd.unregisterService(service)
+          withClue("nothing is registered any more, yet the façade reports ${sd.connectionState}") {
+            pollUntil(5.seconds) { sd.isHealthy() } shouldBe true
+          }
         }
         etcd.deleteChildren(path)
       }

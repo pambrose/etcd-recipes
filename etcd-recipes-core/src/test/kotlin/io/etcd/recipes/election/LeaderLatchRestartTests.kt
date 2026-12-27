@@ -27,13 +27,18 @@ import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.WatchResilience
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
+import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.urls
+import io.grpc.Status
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.comparables.shouldBeLessThan
 import io.kotest.matchers.shouldBe
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.measureTime
@@ -41,7 +46,8 @@ import kotlin.time.measureTime
 /**
  * A [LeaderLatch] stays in the election through an etcd outage: a term that can't start is
  * retried under the watch retry policy, and a latch that finally gives up reports LOST
- * instead of presenting itself as healthy.
+ * instead of presenting itself as healthy. It gives up at once when etcd refuses it (no
+ * permission, say) or its client is closed, and `close()` never waits for a start in progress.
  */
 class LeaderLatchRestartTests : StringSpec() {
   private val base = "/election/${javaClass.simpleName}"
@@ -126,6 +132,83 @@ class LeaderLatchRestartTests : StringSpec() {
         val latch = LeaderLatch(client, "$base/close-while-retrying", resilience = slow).start()
         pollUntil(10.seconds) { latch.hasExceptions } shouldBe true
         withClue("close() waited out the retry delay") { measureTime { latch.close() } shouldBeLessThan 10.seconds }
+      }
+    }
+
+    "close() ends a latch whose start of a term is stuck on an unreachable etcd" {
+      connectToEtcd(urls) { etcd ->
+        val client = HookedClient(etcd)
+        client.refuseKv.store(true)
+        // The default RPC budget (five attempts of 30 s), as an application would have it
+        val config = ResilienceConfig(watch = WatchResilience(RetryPolicy.bounded(1_000, 50.milliseconds)))
+        val latch = LeaderLatch(client, "$base/close-while-starting", resilience = config)
+        thread(isDaemon = true) { latch.start() }
+        pollUntil(15.seconds) { latch.hasExceptions } shouldBe true
+        client.hangKv.store(true) // from refusing calls to not answering them
+        val asked = client.getOptions.size
+        pollUntil(15.seconds) { client.getOptions.size > asked } shouldBe true
+        withClue("close() waited for the stuck start") { finishesWithin(15) { latch.close() } shouldBe true }
+      }
+    }
+
+    "close() releases a first start() that is stuck on an unreachable etcd" {
+      connectToEtcd(urls) { etcd ->
+        val client = HookedClient(etcd)
+        client.hangKv.store(true)
+        val latch = LeaderLatch(client, "$base/close-first-start")
+        val returned = CountDownLatch(1)
+        thread(isDaemon = true) {
+          latch.start()
+          returned.countDown()
+        }
+        pollUntil(10.seconds) { client.getOptions.isNotEmpty() } shouldBe true
+        withClue("close() waited for the stuck start") { finishesWithin(15) { latch.close() } shouldBe true }
+        withClue("start() outlived close()") { returned.await(5, TimeUnit.SECONDS) shouldBe true }
+      }
+    }
+
+    "a latch that etcd refuses reports LOST rather than retry forever" {
+      connectToEtcd(urls) { etcd ->
+        listOf(Status.PERMISSION_DENIED, Status.UNAUTHENTICATED).forEach { status ->
+          val client = HookedClient(etcd)
+          client.kvFaultStatus.store(status)
+          client.refuseKv.store(true)
+          LeaderLatch(client, "$base/refused-${status.code}").start().use { latch ->
+            withClue("${status.code}: a latch that can never lead reports ${latch.connectionState}") {
+              pollUntil(10.seconds) { latch.connectionState == ConnectionState.LOST } shouldBe true
+            }
+            latch.isHealthy() shouldBe false
+          }
+        }
+      }
+    }
+
+    "a latch goes on retrying a failure that may pass" {
+      connectToEtcd(urls) { etcd ->
+        // A proxy's reset, or etcd's "too many requests": neither says anything about the next try
+        listOf(Status.CANCELLED, Status.UNKNOWN, Status.RESOURCE_EXHAUSTED).forEach { status ->
+          val path = "$base/passing-${status.code}"
+          etcd.deleteChildren(path)
+          val client = HookedClient(etcd)
+          client.kvFaultStatus.store(status)
+          client.refuseKv.store(true)
+          LeaderLatch(client, path, resilience = quick(1_000)).start().use { latch ->
+            pollUntil(10.seconds) { latch.hasExceptions } shouldBe true
+            client.refuseKv.store(false)
+            withClue("${status.code}: the latch left the election") { latch.await(15.seconds) shouldBe true }
+          }
+          etcd.deleteChildren(path)
+        }
+      }
+    }
+
+    "a latch on a closed client reports LOST" {
+      val closed = connectToEtcd(urls)
+      closed.close()
+      LeaderLatch(closed, "$base/closed-client").start().use { latch ->
+        withClue("the latch went on retrying a closed client; it reports ${latch.connectionState}") {
+          pollUntil(10.seconds) { latch.connectionState == ConnectionState.LOST } shouldBe true
+        }
       }
     }
   }

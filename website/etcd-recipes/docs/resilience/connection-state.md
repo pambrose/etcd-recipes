@@ -54,7 +54,9 @@ A recipe often runs several streams (a leader election has a participation lease
 leader watch, for example). A `LOST` from a stream that is gone for good — a `Failed`
 event, or a start that failed — **sticks**: until the recipe restarts, no event from its
 other, healthy streams can move it off `LOST`, which would otherwise hide the dead one. A
-lock loss (`Expired`) does not stick; the next acquisition's lease reports afresh.
+service registration is a stream you can replace: `ServiceDiscovery` leaves `LOST` once each
+lost service is registered again or unregistered. A lock loss (`Expired`) does not stick; the
+next acquisition's lease reports afresh.
 
 A recipe built from other recipes reports theirs as its own: a `LeaderLatch` its
 current term's selector, a `ServiceProvider` its cache.

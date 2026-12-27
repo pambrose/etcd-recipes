@@ -23,6 +23,7 @@ import com.pambrose.common.util.randomId
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.watch.WatchEvent.EventType.DELETE
 import io.etcd.recipes.barrier.DistributedBarrier.Companion.defaultClientId
+import io.etcd.recipes.common.DeadlinePassedException
 import io.etcd.recipes.common.EstablishDeclinedException
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
@@ -30,12 +31,14 @@ import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.SelfHealingKeepAlive
 import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.WatchRecoveryListener
+import io.etcd.recipes.common.awaitUntil
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.isKeyPresent
 import io.etcd.recipes.common.putOption
+import io.etcd.recipes.common.readWithin
 import io.etcd.recipes.common.recheckUntilAnswered
 import io.etcd.recipes.common.selfHealingKeepAlive
 import io.etcd.recipes.common.setTo
@@ -48,9 +51,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
+import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 @JvmOverloads
 fun <T> withDistributedBarrier(
@@ -95,11 +100,13 @@ constructor(
   // watch-dispatcher threads, where a concurrent close() must cancel the wait rather
   // than blow it up. close() does not close the client, so it stays valid afterward.
   // The public isBarrierSet() keeps the check.
-  private val barrierKeyPresent: Boolean get() = client.isKeyPresent(barrierPath, resilience.rpc)
+  // A timed wait's reads are bounded by its [deadline].
+  private fun barrierKeyPresent(deadline: ComparableTimeMark? = null): Boolean =
+    readWithin(resilience.rpc, deadline) { rpc -> client.isKeyPresent(barrierPath, rpc) }
 
   fun isBarrierSet(): Boolean {
     checkCloseNotCalled()
-    return barrierKeyPresent
+    return barrierKeyPresent()
   }
 
   @Synchronized
@@ -185,12 +192,24 @@ constructor(
     timeUnit: TimeUnit,
   ): Boolean = waitOnBarrier(timeUnitToDuration(timeout, timeUnit))
 
+  /**
+   * Waits until the barrier is lifted; false when [timeout] elapses first, or when [close] ends the
+   * wait. When etcd stops answering, this returns within about half a second of [timeout].
+   */
   @Throws(InterruptedException::class)
   fun waitOnBarrier(timeout: Duration): Boolean {
     checkCloseNotCalled()
+    return try {
+      waitUntil(if (timeout.isInfinite()) null else TimeSource.Monotonic.markNow() + timeout)
+    } catch (e: DeadlinePassedException) {
+      logger.debug(e) { "Ran out of time reading $barrierPath" }
+      false
+    }
+  }
 
+  private fun waitUntil(deadline: ComparableTimeMark?): Boolean {
     // Check if barrier is present before using watcher
-    return if (!waitOnMissingBarriers && !barrierKeyPresent) {
+    return if (!waitOnMissingBarriers && !barrierKeyPresent(deadline)) {
       true
     } else {
       // Presence at wait start bounds the recovery recheck below: with
@@ -199,7 +218,10 @@ constructor(
       // anchors the watch at observedRevision + 1 so a DELETE landing in the
       // watch-establishment window (between this probe and the watch going live)
       // is still delivered; the pre-live recheck below is then only a fast path.
-      val startProbe = client.getResponse(barrierPath, getOption { withCountOnly(true) }, resilience.rpc)
+      val startProbe =
+        readWithin(resilience.rpc, deadline) { rpc ->
+          client.getResponse(barrierPath, getOption { withCountOnly(true) }, rpc)
+        }
       val barrierPresentAtStart = startProbe.count > 0L
       val observedRevision = startProbe.header.revision
       val waitLatch = CountDownLatch(1)
@@ -209,7 +231,7 @@ constructor(
           withNoPut(true)
         }
       val watchFailure = AtomicReference<Throwable?>(null)
-      val recoveryListener = waiterRecoveryListener(barrierPresentAtStart, waitLatch, watchFailure)
+      val recoveryListener = waiterRecoveryListener(barrierPresentAtStart, deadline, waitLatch, watchFailure)
 
       // Register a cancellation hook so close() can release this waiter.
       val cancelled = AtomicBoolean(false)
@@ -241,10 +263,10 @@ constructor(
             val released =
               try {
                 // Check one more time in case watch missed the delete just after last check
-                if (!waitOnMissingBarriers && !barrierKeyPresent)
+                if (!waitOnMissingBarriers && !barrierKeyPresent(deadline))
                   waitLatch.countDown()
 
-                waitLatch.await(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+                waitLatch.awaitUntil(deadline)
               } finally {
                 waitLatch.countDown() // ends a recovery's re-probe, so the watch can close
               }
@@ -268,6 +290,7 @@ constructor(
   // out instead of parking until timeout.
   private fun waiterRecoveryListener(
     barrierPresentAtStart: Boolean,
+    deadline: ComparableTimeMark?,
     waitLatch: CountDownLatch,
     watchFailure: AtomicReference<Throwable?>,
   ): WatchRecoveryListener =
@@ -278,10 +301,11 @@ constructor(
           is WatchRecoveryEvent.Resubscribed, is WatchRecoveryEvent.Resynced -> {
             recheckUntilAnswered(
               resilience.watch.retryPolicy,
+              event,
               waitLatch,
               watchFailure,
               onFailure = { e -> recordException(e) },
-            ) { !barrierKeyPresent && (barrierPresentAtStart || !waitOnMissingBarriers) }
+            ) { !barrierKeyPresent(deadline) && (barrierPresentAtStart || !waitOnMissingBarriers) }
           }
 
           is WatchRecoveryEvent.Failed -> {

@@ -178,8 +178,8 @@ listener receives the same snapshot. An `INITIALIZED` listener may call `rebuild
 !!! warning "`NORMAL` does not start with what is already there"
 
     `NORMAL` skips the snapshot and watches from the moment you call `start()`. It makes one
-    small read to learn that point, so it throws when etcd can't be reached, and the cache can
-    then be started again. Children that existed
+    small read to learn that point, whatever `waitOnStartComplete` says, so it throws when
+    etcd can't be reached, and the cache can then be started again. Children that existed
     before you started are invisible until something touches them. That is occasionally
     what you want (you only care about *changes*), and almost never what people mean when
     they reach for a cache. Prefer `BUILD_INITIAL_CACHE`.

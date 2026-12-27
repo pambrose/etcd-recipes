@@ -45,15 +45,23 @@ class RpcResilience
     val operationTimeout: Duration = 30.seconds,
     val metrics: EtcdMetrics = EtcdMetrics.NoOp,
   ) {
-    fun withMetrics(metrics: EtcdMetrics): RpcResilience = RpcResilience(retryPolicy, operationTimeout, metrics)
+    fun withMetrics(metrics: EtcdMetrics): RpcResilience = withBudget(retryPolicy, attemptLimit, metrics)
 
-    // Here rather than at its caller in Deadlines.kt: with a constructor call in a file compiled
+    // How long an attempt starting now may take at most, for a budget bounded by a deadline
+    private var attemptLimit: (() -> Duration)? = null
+
+    /** The timeout for an attempt that starts now: [operationTimeout], or less when a deadline is near. */
+    internal val attemptTimeout: Duration
+      get() = attemptLimit?.let { limit -> minOf(operationTimeout, limit()) } ?: operationTimeout
+
+    // Here rather than at its callers in Deadlines.kt: with a constructor call in a file compiled
     // before this one, Kotlin 2.5.0 leaves out some of the constructor's @JvmOverloads variants,
     // which Java clients use (make api-check notices).
     internal fun withBudget(
       retryPolicy: RetryPolicy,
-      operationTimeout: Duration,
-    ): RpcResilience = RpcResilience(retryPolicy, operationTimeout, metrics)
+      attemptLimit: (() -> Duration)? = this.attemptLimit,
+      metrics: EtcdMetrics = this.metrics,
+    ): RpcResilience = RpcResilience(retryPolicy, operationTimeout, metrics).also { it.attemptLimit = attemptLimit }
 
     companion object {
       @JvmField

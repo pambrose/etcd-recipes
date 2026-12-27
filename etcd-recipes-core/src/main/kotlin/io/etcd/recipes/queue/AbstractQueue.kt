@@ -317,6 +317,7 @@ abstract class AbstractQueue(
           is WatchRecoveryEvent.Resubscribed, is WatchRecoveryEvent.Resynced -> {
             recheckUntilAnswered(
               resilience.watch.retryPolicy,
+              event,
               watchLatch,
               watchFailure,
               onFailure = { e -> recordException(e) },

@@ -52,8 +52,8 @@ import kotlin.time.Duration.Companion.seconds
  *   (priority);
  * - an idle orphan sweep diffs keys instead of a transaction per claim in flight, and
  *   doesn't repeat on every empty receive;
- * - a claim whose commit response was lost is reconciled into the claimed item, and never
- *   into another thread's claim on a shared instance;
+ * - a claim whose commit response was lost, whatever the status, is reconciled into the claimed
+ *   item, and never into another thread's claim on a shared instance;
  * - a claim that can't be reconciled (the re-read fails too) is released by the sweeper, so
  *   its item isn't held until the consumer restarts, however late the claim commits;
  * - enqueues, takes, receives, and acks reach the queue metrics.
@@ -153,6 +153,47 @@ class QueueCostAndAmbiguityTests : StringSpec() {
           item.ack() shouldBe true
         }
         etcd.deleteChildren(path)
+      }
+    }
+
+    "a claim is reconciled after any failure that isn't a refusal by etcd" {
+      connectToEtcd(urls) { etcd ->
+        // A proxy that resets the stream after the commit gives the client one of these
+        listOf(Status.CANCELLED, Status.UNKNOWN, Status.ABORTED).forEach { status ->
+          val path = "$base/ambiguous-${status.code}"
+          etcd.deleteChildren(path)
+          val client = HookedClient(etcd)
+          client.kvFaultStatus.store(status)
+          DistributedWorkQueue(client, path).use { queue ->
+            queue.enqueue("job")
+            client.loseNextTxnResponse.store(true)
+            val received = runCatching { queue.tryReceive() }
+            withClue("${status.code}: the committed claim was thrown away: ${received.exceptionOrNull()}") {
+              received.getOrNull().shouldNotBeNull().ack() shouldBe true
+            }
+          }
+          etcd.deleteChildren(path)
+        }
+      }
+    }
+
+    "a claim that etcd refuses is reported without looking for its marker" {
+      connectToEtcd(urls) { etcd ->
+        listOf(Status.PERMISSION_DENIED, Status.RESOURCE_EXHAUSTED).forEach { status ->
+          val path = "$base/refused-${status.code}"
+          etcd.deleteChildren(path)
+          val client = HookedClient(etcd)
+          DistributedWorkQueue(client, path).use { queue ->
+            queue.enqueue("job")
+            client.beforeTxn.store { throw StatusRuntimeException(status.withDescription("refused")) }
+            client.getOptions.clear()
+            runCatching { queue.tryReceive() }.isFailure shouldBe true
+            withClue("${status.code}: re-read the marker of a claim that can't have committed") {
+              client.getOptions.none { (key, _) -> key.startsWith("$path/claims/") } shouldBe true
+            }
+          }
+          etcd.deleteChildren(path)
+        }
       }
     }
 

@@ -133,7 +133,7 @@ internal object WaiterSupport {
         when (event) {
           is WatchRecoveryEvent.Resubscribed, is WatchRecoveryEvent.Resynced -> {
             // A DELETE may have been lost while the stream was dead
-            recheckUntilAnswered(resilience.watch.retryPolicy, latch, failure, recordException, shouldWake)
+            recheckUntilAnswered(resilience.watch.retryPolicy, event, latch, failure, recordException, shouldWake)
           }
 
           is WatchRecoveryEvent.Failed -> {

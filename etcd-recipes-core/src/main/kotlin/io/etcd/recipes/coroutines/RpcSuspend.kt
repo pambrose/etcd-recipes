@@ -56,14 +56,15 @@ internal suspend fun <T> suspendRetryRpc(
     var lastFailure: Throwable
     while (true) {
       attempt += 1
+      val timeout = rpc.attemptTimeout
       val future = op()
       try {
         val boxed =
-          if (rpc.operationTimeout.isFinite()) {
+          if (timeout.isFinite()) {
             // withTimeoutOrNull instead of withTimeout: an enclosing withTimeout's
             // TimeoutCancellationException must never be mistaken for our attempt
             // timeout — here any CancellationException reaching the catch is external.
-            withTimeoutOrNull(rpc.operationTimeout) { Boxed(future.await()) }
+            withTimeoutOrNull(timeout) { Boxed(future.await()) }
           } else {
             Boxed(future.await())
           }
@@ -72,7 +73,7 @@ internal suspend fun <T> suspendRetryRpc(
           return boxed.value
         }
         future.cancel(true)
-        lastFailure = TimeoutException("$opName attempt timed out after ${rpc.operationTimeout}")
+        lastFailure = TimeoutException("$opName attempt timed out after $timeout")
       } catch (e: CancellationException) {
         future.cancel(true)
         throw e
@@ -104,13 +105,14 @@ internal suspend fun <T> suspendAwaitRpc(
   val start = TimeSource.Monotonic.markNow()
   var failed = true
   try {
+    val timeout = rpc.attemptTimeout
     val result =
-      if (rpc.operationTimeout.isFinite()) {
-        val boxed = withTimeoutOrNull(rpc.operationTimeout) { Boxed(future.await()) }
+      if (timeout.isFinite()) {
+        val boxed = withTimeoutOrNull(timeout) { Boxed(future.await()) }
         if (boxed == null) {
           future.cancel(true)
-          val timeout = TimeoutException("$opName attempt timed out after ${rpc.operationTimeout}")
-          throw EtcdRecipeRuntimeException("$opName timed out after ${rpc.operationTimeout}", timeout)
+          val cause = TimeoutException("$opName attempt timed out after $timeout")
+          throw EtcdRecipeRuntimeException("$opName timed out after $timeout", cause)
         }
         boxed.value
       } else {

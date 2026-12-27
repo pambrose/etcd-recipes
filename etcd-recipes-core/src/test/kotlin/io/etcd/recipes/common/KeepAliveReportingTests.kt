@@ -20,8 +20,6 @@ package io.etcd.recipes.common
 
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.Lease
-import io.etcd.jetcd.common.exception.ErrorCode
-import io.etcd.jetcd.common.exception.EtcdExceptionFactory
 import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.support.CloseableClient
@@ -62,7 +60,7 @@ class KeepAliveReportingTests : StringSpec() {
       stopped.shouldBeEmpty()
 
       stream.onError(
-        EtcdExceptionFactory.newEtcdException(ErrorCode.NOT_FOUND, "etcdserver: requested lease not found"),
+        leaseNotFound(),
       )
       stopped.size shouldBe 1
 

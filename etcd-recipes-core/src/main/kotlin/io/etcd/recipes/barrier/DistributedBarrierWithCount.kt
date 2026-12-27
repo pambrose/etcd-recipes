@@ -47,6 +47,7 @@ import io.etcd.recipes.common.equalTo
 import io.etcd.recipes.common.getChildCount
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.mayHaveLostEvents
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.recheckUntilAnswered
 import io.etcd.recipes.common.retryRpc
@@ -221,11 +222,13 @@ constructor(
 
     val watchFailure = AtomicReference<Throwable?>(null)
 
-    // checkWaiterCount() off the waiter's thread, where a failed read has no caller to reach:
-    // the event that prompted it won't come again, so it is repeated until etcd answers
-    fun recheck() {
+    // checkWaiterCount() off the waiter's thread, where a failed read has no caller to reach. It
+    // is repeated until etcd answers: a waiter's PUT that prompted it won't come again, and a
+    // recovery may have lost one.
+    fun recheck(mayHaveLostEvents: Boolean = true) {
       recheckUntilAnswered(
         resilience.watch.retryPolicy,
+        mayHaveLostEvents,
         waitEnded = { pause -> keepAliveClosed.waitUntilTrue(pause) },
         onFailure = { e -> recordException(e) },
         onAbandoned = { e ->
@@ -330,7 +333,7 @@ constructor(
                   reportRecoveryEvent(event)
                   when (event) {
                     is WatchRecoveryEvent.Resubscribed, is WatchRecoveryEvent.Resynced -> {
-                      recheck()
+                      recheck(event.mayHaveLostEvents())
                     }
 
                     is WatchRecoveryEvent.Failed -> {

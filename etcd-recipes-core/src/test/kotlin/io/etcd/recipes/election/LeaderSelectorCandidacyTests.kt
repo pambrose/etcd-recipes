@@ -19,6 +19,8 @@
 package io.etcd.recipes.election
 
 import io.etcd.recipes.common.HookedClient
+import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.deleteKey
@@ -57,6 +59,7 @@ import kotlin.time.Duration.Companion.seconds
  *   from elsewhere during the term's cleanup can't leave `close()` hanging;
  * - an attempt that fails (not a lost CAS) is retried rather than leaving the election
  *   leaderless;
+ * - `close()` doesn't sit out the retries of the RPC in progress when etcd is unreachable;
  * - `start()` can't hang: not on a single-thread executor, not on a closed client, and a
  *   rejected start leaves the selector closable;
  * - the leader-key watches (selector, observer, and flow) are anchored at the revision
@@ -224,6 +227,45 @@ class LeaderSelectorCandidacyTests : StringSpec() {
         releaseB.countDown()
         b.close()
         etcd.deleteChildren(path)
+      }
+    }
+
+    "close() doesn't wait out an election attempt's retries when etcd is unreachable" {
+      connectToEtcd(urls) { etcd ->
+        // Five tries of 3 s each, for the read of the leader key and for the lease grant alike
+        val resilience = ResilienceConfig(rpc = RpcResilience(operationTimeout = 3.seconds))
+        val outages =
+          mapOf<String, (HookedClient) -> Unit>(
+            "read" to { it.hangKv.store(true) },
+            "grant" to { it.hangLeaseGrants.store(true) },
+          )
+        outages.forEach { (stuck, begin) ->
+          val path = "$base/close-in-outage-$stuck"
+          etcd.deleteChildren(path)
+          val releaseA = CountDownLatch(1)
+          val a = LeaderSelector(etcd, path, blockingLeader(releaseA)).start()
+          pollUntil(10.seconds) { a.isLeader } shouldBe true
+          val client = HookedClient(etcd)
+          val standby =
+            LeaderSelector(client, path, LeaderSelectorListenerAdapter(), clientId = "standby", resilience = resilience)
+              .start()
+          pollUntil(10.seconds) {
+            LeaderSelector.getParticipants(etcd, path).any { it.clientId == "standby" }
+          } shouldBe true
+          Thread.sleep(500) // past the attempt made at start()
+          begin(client)
+          val attempted = CountDownLatch(1)
+          if (stuck == "read") {
+            client.beforeGet.store { attempted.countDown() }
+          } else {
+            client.beforeLeaseGrant.store { attempted.countDown() }
+          }
+          releaseA.countDown()
+          a.close() // the leader key goes, so the standby runs for leader
+          withClue("$stuck: the standby made no attempt") { attempted.await(10, TimeUnit.SECONDS) shouldBe true }
+          withClue("$stuck: close() waited for every retry") { finishesWithin(9) { standby.close() } shouldBe true }
+          etcd.deleteChildren(path)
+        }
       }
     }
 

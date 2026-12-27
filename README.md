@@ -449,8 +449,9 @@ selector.addConnectionStateListener { new, prev ->
 
 `LOST` means a lease expired or recovery was abandoned — ownership may have been
 lost during the outage (a leader, for example, has already stepped down by then). A
-`LOST` from a stream that's gone for good sticks until the recipe restarts, so a later
-`RECONNECTED` from another stream can't hide it. Listeners run on the recipe's own
+`LOST` from a stream that's gone for good sticks until the recipe restarts (or, for a service
+registration, until it's registered again or unregistered), so a later `RECONNECTED` from
+another stream can't hide it. Listeners run on the recipe's own
 notifier thread, one at a time and in the order the changes happened, never on jetcd's
 event loop.
 

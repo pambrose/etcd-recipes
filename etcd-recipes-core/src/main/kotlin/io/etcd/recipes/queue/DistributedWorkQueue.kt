@@ -51,7 +51,7 @@ import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.getValue
 import io.etcd.recipes.common.hasPassed
 import io.etcd.recipes.common.isLeaseNotFound
-import io.etcd.recipes.common.isRetriableRpcFailure
+import io.etcd.recipes.common.isRefusal
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.readWithin
 import io.etcd.recipes.common.selfHealingKeepAlive
@@ -480,7 +480,7 @@ class DistributedWorkQueue
           // is ours, the item is ours, and returning it keeps the claim from being stranded.
           if (!e.isLeaseNotFound()) {
             // etcd refused it outright (no permission, say): it can't have landed, or still land
-            if (!e.isRetriableRpcFailure() && e.cause !is InterruptedException) throw e
+            if (e.isRefusal()) throw e
             val claim = UnresolvedClaim(id, head.value, attempt, head.modRevision)
             reconcileClaim(claim, leaseId, marker)?.let { return ClaimAttempt(it, 0L) }
             throw e

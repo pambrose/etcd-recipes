@@ -23,6 +23,8 @@ import io.etcd.jetcd.KV
 import io.etcd.jetcd.KeyValue
 import io.etcd.jetcd.Lease
 import io.etcd.jetcd.Txn
+import io.etcd.jetcd.common.exception.ErrorCode
+import io.etcd.jetcd.common.exception.EtcdExceptionFactory
 import io.etcd.jetcd.kv.GetResponse
 import io.etcd.jetcd.kv.TxnResponse
 import io.etcd.jetcd.lease.LeaseGrantResponse
@@ -30,6 +32,10 @@ import io.etcd.jetcd.lease.LeaseRevokeResponse
 import io.mockk.every
 import io.mockk.mockk
 import java.util.concurrent.CompletableFuture
+
+/** What etcd answers a renewal of a lease that has expired or was revoked with. */
+internal fun leaseNotFound() =
+  EtcdExceptionFactory.newEtcdException(ErrorCode.NOT_FOUND, "etcdserver: requested lease not found")
 
 /**
  * MockK fixture for a [Client] whose every transaction reports failure and whose

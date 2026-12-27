@@ -58,6 +58,9 @@ class HookedClient(
   /** Runs before the next `kvClient.txn()`. */
   val beforeTxn = AtomicReference<(() -> Unit)?>(null)
 
+  /** What the KV faults below fail a call with. */
+  val kvFaultStatus = AtomicReference(Status.UNAVAILABLE)
+
   /** How many transactions have been committed through this client. */
   val txnCount = AtomicInt(0)
 
@@ -79,10 +82,10 @@ class HookedClient(
    */
   val afterGet = AtomicReference<(() -> Unit)?>(null)
 
-  /** While set, `kvClient.get(key, option)` calls and transaction commits fail with UNAVAILABLE. */
+  /** While set, `kvClient.get(key, option)` calls and transaction commits fail. */
   val refuseKv = AtomicBoolean(false)
 
-  /** The next this-many `kvClient.get(key, option)` calls or transaction commits fail with UNAVAILABLE. */
+  /** The next this-many `kvClient.get(key, option)` calls or transaction commits fail. */
   val refuseKvCalls = AtomicInt(0)
 
   /** While set, `kvClient.get(key, option)` calls and transaction commits never complete (etcd is unreachable). */
@@ -135,8 +138,10 @@ class HookedClient(
   /** Runs after the next `watchClient.watch(key, option, listener)` returns its watcher. */
   val afterWatch = AtomicReference<(() -> Unit)?>(null)
 
-  private fun <T> refused(what: String): CompletableFuture<T> =
-    CompletableFuture.failedFuture(StatusRuntimeException(Status.UNAVAILABLE.withDescription(what)))
+  private fun <T> refused(
+    what: String,
+    status: Status = kvFaultStatus.load(),
+  ): CompletableFuture<T> = CompletableFuture.failedFuture(StatusRuntimeException(status.withDescription(what)))
 
   // The outcome a KV fault gives a call instead of sending it, or null when none applies
   private fun <T> kvFault(): CompletableFuture<T>? =
@@ -183,7 +188,7 @@ class HookedClient(
 
       override fun revoke(leaseId: Long): CompletableFuture<LeaseRevokeResponse> =
         if (failLeaseRevokes.fetchAndDecrement() > 0) {
-          refused("revoke refused")
+          refused("revoke refused", Status.UNAVAILABLE)
         } else {
           delegate.leaseClient.revoke(leaseId)
         }

@@ -285,9 +285,9 @@ class SelfHealingKeepAlive internal constructor(
 
   // Whether etcd still held the lease, now renewed for a full TTL. (Its remaining TTL can't
   // tell: etcd rounds that down, so it reads 0 for all of a live lease's last second.) When
-  // etcd says the lease is gone, so are its keys. Throws when there was no answer: the lease
-  // may still be alive, so the heal asks again later rather than re-grant. Any other refusal
-  // (no permission to renew, say) would never change, so it counts as gone.
+  // etcd says the lease is gone, so are its keys. Another refusal that would never change (no
+  // permission to renew, say) counts as gone too. Any other failure throws: the lease may still
+  // be alive, so the heal asks again later rather than re-grant.
   @Suppress("TooGenericExceptionCaught")
   private fun renewOnce(leaseId: Long): Boolean =
     try {
@@ -296,7 +296,7 @@ class SelfHealingKeepAlive internal constructor(
         .get(resilience.healOperationTimeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
       true
     } catch (e: Exception) {
-      if (e is InterruptedException || e.isRetriableRpcFailure()) throw e
+      if (e is InterruptedException || !e.isLastingRefusal()) throw e
       if (!e.isLeaseNotFound()) logger.debug(e) { "keepAliveOnce($leaseId) was refused; re-granting" }
       false
     }

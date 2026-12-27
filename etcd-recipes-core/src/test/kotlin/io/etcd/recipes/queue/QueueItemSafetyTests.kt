@@ -32,19 +32,24 @@ import io.etcd.recipes.common.putValue
 import io.etcd.recipes.common.urls
 import io.etcd.recipes.coroutines.awaitTryDequeue
 import io.etcd.recipes.coroutines.receive
+import io.grpc.Status
+import io.grpc.StatusRuntimeException
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.collections.shouldHaveSize
+import io.kotest.matchers.comparables.shouldBeLessThan
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import java.util.Locale
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTime
 
 /**
  * No queue operation loses or misplaces an item:
@@ -218,6 +223,44 @@ class QueueItemSafetyTests : StringSpec() {
           withClue("receive threw ${received!!.exceptionOrNull()}") { received.isSuccess shouldBe true }
           received.getOrNull() shouldBe null
         }
+      }
+    }
+
+    "a poll whose first read was slow still returns close to its timeout" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/slow-then-gone"
+        etcd.deleteChildren(path)
+        DistributedQueue(etcd, path).use { it.enqueue("a") }
+
+        fun pollTime(prepare: (HookedClient) -> Unit): Duration {
+          val client = HookedClient(etcd)
+          prepare(client)
+          return DistributedQueue(client, path).use { queue ->
+            measureTime { runCatching { queue.poll(3.seconds) }.getOrThrow() shouldBe null }
+          }
+        }
+
+        // The first read fails late, and its retry is never answered
+        val retried =
+          pollTime { client ->
+            client.beforeGet.store {
+              Thread.sleep(2_000)
+              client.hangKv.store(true)
+              throw StatusRuntimeException(Status.UNAVAILABLE.withDescription("no leader"))
+            }
+          }
+        withClue("a retried read ran past the 3 s timeout") { retried shouldBeLessThan 4.5.seconds }
+
+        // The first of the two reads that find the head answers late, and the second never does
+        val second =
+          pollTime { client ->
+            client.afterGet.store {
+              Thread.sleep(2_000)
+              client.hangKv.store(true)
+            }
+          }
+        withClue("the second read ran past the 3 s timeout") { second shouldBeLessThan 4.5.seconds }
+        etcd.deleteChildren(path)
       }
     }
 

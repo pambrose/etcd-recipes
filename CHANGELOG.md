@@ -24,7 +24,8 @@ callers now need Kotlin 2.4 or newer.
 - `ServiceDiscovery.queryForInstance` throws `EtcdRecipeException` for an entry it can't
   decode, rather than a serialization exception.
 - `LeaderLatch.start()` no longer gives up when etcd is unreachable: it returns, and the latch
-  joins the election once etcd is back.
+  joins the election once etcd is back. When etcd refuses the latch (it has no permission on the
+  election path, say), `start()` returns too, and the latch reports `LOST`.
 - `PathChildrenCache.start(NORMAL)` makes one small read, so it now throws when etcd can't be
   reached. The cache can then be started again.
 - A `TypedPathChildrenCache` listener now receives a `CHILD_REMOVED` event with null `data`
@@ -75,15 +76,19 @@ Queues:
 Waiting and recovery:
 
 - A parked waiter (a lock, a queue take, a barrier) whose re-read failed after its watch
-  recovered could stay parked for good. The re-read is now repeated until it gets an answer or
-  the watch's retry policy gives up, which fails the wait.
+  recovered could stay parked for good. The re-read is now repeated until it gets an answer. If
+  the event the waiter needs may have been lost, the wait fails once the watch's retry policy
+  gives up.
 - A lease that jetcd reports expired is renewed if etcd still holds it. The old check read its
   remaining time, which etcd rounds down, so a lease in its last second looked gone. When etcd
   doesn't answer, the healer asks again rather than granting a second lease.
 - `isKeyPresent` and the start of `waitOnBarrier` make a plain read, which is retried through a
-  brief outage. They used a transaction, which isn't.
-- A `LeaderLatch` whose next term failed to start left the election for good. It now retries
-  under its watch retry policy, and reports `SUSPENDED` until a term starts.
+  brief outage. They used a transaction, which isn't. A timed `waitOnBarrier` returns close to
+  its timeout when etcd stops answering.
+- A `LeaderLatch` whose next term failed to start left the election for good, and went on
+  looking healthy. It now retries under its watch retry policy, and reports `SUSPENDED` until a
+  term starts. It reports `LOST` if it does leave: the policy gave up, etcd refused it, or its
+  client is closed.
 - `LeaderObserver.start()` can be called again after it failed.
 - A reusable recipe such as `LeaderSelector` stopped notifying its connection-state and
   exception listeners once it had been closed and restarted.
@@ -96,7 +101,8 @@ Caches, discovery, and flows:
 - `NodeCache` and `PathChildrenCache` can be closed without having been started, which also
   frees the latter's executor.
 - `ServiceDiscovery` reports its registrations' health as its own: a lease that couldn't be
-  healed never showed in its `connectionState`, `isHealthy()`, or `exceptions`.
+  healed never showed in its `connectionState`, `isHealthy()`, or `exceptions`. The `LOST` it
+  then reports ends when that service is registered again or unregistered.
 - `leadershipAsFlow` always emits the current leader first. A hand-off during its setup could
   come before it, leaving a collector with the old leader.
 
@@ -106,6 +112,9 @@ Leader election:
   down interrupts the leader's thread, and an interrupt that arrived while the term was
   already cleaning up skipped the signal `close()` waits for. A `LeaderLatch` that hit this
   stopped running for leader. 0.13.0 is affected.
+- While etcd is unreachable, `LeaderSelector.close()` no longer sits out every retry of the call
+  in progress, which could take two and a half minutes. `LeaderLatch.close()` interrupts a term
+  that is still starting, and its `closeJoinTimeout` now covers closing the term's selector.
 
 ### Changed (dependencies)
 

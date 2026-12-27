@@ -50,7 +50,8 @@ fun <T> withServiceDiscovery(
  * [ServiceProvider] directly without pulling in the rest.
  *
  * The registrations' health is this façade's own: a lease that expires or can't be healed shows
- * in its [connectionState], [isHealthy], and [exceptions], and reaches its listeners. A cache or
+ * in its [connectionState], [isHealthy], and [exceptions], and reaches its listeners. One that
+ * can't be healed stays LOST until the service is registered again or unregistered. A cache or
  * provider it hands out reports its health itself.
  */
 class ServiceDiscovery

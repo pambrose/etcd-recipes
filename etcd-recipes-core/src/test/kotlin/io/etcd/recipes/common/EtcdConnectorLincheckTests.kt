@@ -63,6 +63,12 @@ class ConnectionStateOperations {
   fun leaseRestored() = connector.lease(LeaseEvent.Restored(1L, 2L))
 
   @Operation
+  fun leaseFailed() = connector.lease(LeaseEvent.Failed(1L, null))
+
+  @Operation
+  fun streamRetired() = connector.reportStreamRetired(remaining = ConnectionState.RECONNECTED)
+
+  @Operation
   fun reset() = connector.reset()
 
   @Operation
@@ -93,7 +99,7 @@ class RecordedExceptionOperations {
  * An [EtcdConnector]'s connection state and recorded exceptions are updated by every stream a
  * recipe runs (watch dispatchers, lease healers, the acquiring thread), concurrently. Lincheck
  * checks that concurrent updates and reads behave as if they ran one at a time, including a
- * permanent LOST that nothing but a reset clears. (Listener delivery runs on a JDK thread pool,
+ * permanent LOST that only a reset, or replacing the lost stream, clears. (Listener delivery runs on a JDK thread pool,
  * which Lincheck's model checker doesn't handle alongside test threads; ConnectorNotificationTests
  * covers its ordering.)
  */

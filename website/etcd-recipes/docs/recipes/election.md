@@ -219,11 +219,12 @@ A term that can't start, because etcd is unreachable, is retried under the retry
 latch's [`WatchResilience`](../resilience/index.md), which by default never gives up. That
 includes the first one: `start()` doesn't throw, and the latch joins the election once etcd is
 back. Meanwhile each failure is recorded in `exceptions` and `connectionState` is `SUSPENDED`.
-If a bounded policy gives up, or the client is closed, the latch is out of the election for good
-and reports `LOST`.
+If a bounded policy gives up, the latch is out of the election for good and reports `LOST`. So it
+is, at once, when no retry could succeed: etcd refuses it (it has no permission on the election
+path, say), or the client is closed.
 
 `close()` waits up to `closeJoinTimeout` (30 seconds by default) for the worker to finish
-before interrupting it. Java sets it through the constructor that ends in
+before interrupting it. A term that is still starting is interrupted right away. Java sets it through the constructor that ends in
 `(closeJoinTimeout, unit)`, since the `Duration` parameter is hidden from Java.
 
 ### Awaiting leadership
