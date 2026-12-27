@@ -41,7 +41,9 @@ client that armed it is the one that should remove it. A genuine failure, such a
 unreachable etcd or a refused lease grant, throws `EtcdRecipeRuntimeException` with its
 cause rather than reading as `false`. `removeBarrier()` returns `false` if this instance
 already removed it and hasn't set it again since. One instance can set, remove, and set the
-barrier again.
+barrier again. Closing the instance ends a `setBarrier()` or `removeBarrier()` that is still
+waiting for etcd: the call throws `EtcdRecipeRuntimeException`, and `close()` doesn't wait out its
+retries.
 
 Everyone else waits:
 
@@ -200,7 +202,9 @@ than leaving a round that everyone else still sees standing.
 `waitOnBarrier` throws `InterruptedException` and `EtcdRecipeException` — the latter when
 the waiter's own key cannot be established, which means somebody else is already using that
 exact token and this wait can never be counted. Any other failure to set up the wait, such
-as an unreachable etcd, throws `EtcdRecipeRuntimeException` with its cause.
+as an unreachable etcd, throws `EtcdRecipeRuntimeException` with its cause, once retries have
+failed too. The bounded overloads count that time: they return `false` within about two seconds
+of the timeout, whether etcd is unreachable or the other members just haven't arrived.
 
 === "Kotlin"
 

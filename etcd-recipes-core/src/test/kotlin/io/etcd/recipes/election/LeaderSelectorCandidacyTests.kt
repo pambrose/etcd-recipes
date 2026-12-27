@@ -18,26 +18,29 @@
 
 package io.etcd.recipes.election
 
+import io.etcd.recipes.common.ConnectionState
 import io.etcd.recipes.common.HookedClient
-import io.etcd.recipes.common.ResilienceConfig
-import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.getValue
 import io.etcd.recipes.common.pollUntil
+import io.etcd.recipes.common.putValue
 import io.etcd.recipes.common.urls
 import io.etcd.recipes.coroutines.leadershipAsFlow
 import io.grpc.Status
 import io.grpc.StatusRuntimeException
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
+import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.comparables.shouldBeGreaterThan
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
@@ -59,7 +62,8 @@ import kotlin.time.Duration.Companion.seconds
  *   from elsewhere during the term's cleanup can't leave `close()` hanging;
  * - an attempt that fails (not a lost CAS) is retried rather than leaving the election
  *   leaderless;
- * - `close()` doesn't sit out the retries of the RPC in progress when etcd is unreachable;
+ * - `close()` ends the RPC in progress rather than wait for it when etcd is unreachable;
+ * - a candidate that etcd refuses to let write reports LOST until a write is accepted;
  * - `start()` can't hang: not on a single-thread executor, not on a closed client, and a
  *   rejected start leaves the selector closable;
  * - the leader-key watches (selector, observer, and flow) are anchored at the revision
@@ -68,10 +72,11 @@ import kotlin.time.Duration.Companion.seconds
 class LeaderSelectorCandidacyTests : StringSpec() {
   private val base = "/election/${javaClass.simpleName}"
 
+  // Leads until released. The limit is for a test that fails first: closing its leader mustn't hang.
   private fun blockingLeader(release: CountDownLatch) =
     object : LeaderSelectorListenerAdapter() {
       override fun takeLeadership(selector: LeaderSelector) {
-        release.await()
+        release.await(60, TimeUnit.SECONDS)
       }
     }
 
@@ -230,42 +235,201 @@ class LeaderSelectorCandidacyTests : StringSpec() {
       }
     }
 
-    "close() doesn't wait out an election attempt's retries when etcd is unreachable" {
+    "close() ends an election attempt that is stuck on an unreachable etcd" {
       connectToEtcd(urls) { etcd ->
-        // Five tries of 3 s each, for the read of the leader key and for the lease grant alike
-        val resilience = ResilienceConfig(rpc = RpcResilience(operationTimeout = 3.seconds))
-        val outages =
-          mapOf<String, (HookedClient) -> Unit>(
-            "read" to { it.hangKv.store(true) },
-            "grant" to { it.hangLeaseGrants.store(true) },
+        val stages =
+          mapOf<String, (HookedClient, () -> Unit) -> Unit>(
+            "read" to { client, cutOff -> client.beforeGet.store(cutOff) },
+            "grant" to { client, cutOff -> client.beforeLeaseGrant.store(cutOff) },
+            "claim" to { client, cutOff -> client.beforeTxn.store(cutOff) },
           )
-        outages.forEach { (stuck, begin) ->
-          val path = "$base/close-in-outage-$stuck"
+        stages.forEach { (stage, arrange) ->
+          val path = "$base/close-in-outage-$stage"
           etcd.deleteChildren(path)
           val releaseA = CountDownLatch(1)
           val a = LeaderSelector(etcd, path, blockingLeader(releaseA)).start()
           pollUntil(10.seconds) { a.isLeader } shouldBe true
           val client = HookedClient(etcd)
-          val standby =
-            LeaderSelector(client, path, LeaderSelectorListenerAdapter(), clientId = "standby", resilience = resilience)
-              .start()
+          val standby = LeaderSelector(client, path, LeaderSelectorListenerAdapter(), clientId = "standby").start()
           pollUntil(10.seconds) {
             LeaderSelector.getParticipants(etcd, path).any { it.clientId == "standby" }
           } shouldBe true
           Thread.sleep(500) // past the attempt made at start()
-          begin(client)
           val attempted = CountDownLatch(1)
-          if (stuck == "read") {
-            client.beforeGet.store { attempted.countDown() }
-          } else {
-            client.beforeLeaseGrant.store { attempted.countDown() }
+          arrange(client) {
+            client.isUnreachable.store(true)
+            attempted.countDown()
           }
           releaseA.countDown()
           a.close() // the leader key goes, so the standby runs for leader
-          withClue("$stuck: the standby made no attempt") { attempted.await(10, TimeUnit.SECONDS) shouldBe true }
-          withClue("$stuck: close() waited for every retry") { finishesWithin(9) { standby.close() } shouldBe true }
+          withClue("$stage: the standby made no attempt") { attempted.await(10, TimeUnit.SECONDS) shouldBe true }
+          Thread.sleep(200) // let the call go unanswered
+          withClue("$stage: close() waited for the stuck attempt") {
+            finishesWithin(10) { standby.close() } shouldBe true
+          }
+          withClue("$stage: ending the attempt was recorded as a failure") { standby.exceptions.shouldBeEmpty() }
           etcd.deleteChildren(path)
         }
+      }
+    }
+
+    "close() ends a participant's registration that is stuck on an unreachable etcd" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/close-while-registering"
+        etcd.deleteChildren(path)
+        val releaseA = CountDownLatch(1)
+        LeaderSelector(etcd, path, blockingLeader(releaseA)).start().use { a ->
+          pollUntil(10.seconds) { a.isLeader } shouldBe true
+          val client = HookedClient(etcd)
+          val registering = CountDownLatch(1)
+          client.beforeLeaseGrant.store {
+            client.isUnreachable.store(true)
+            registering.countDown()
+          }
+          val standby = LeaderSelector(client, path, LeaderSelectorListenerAdapter()).start()
+          registering.await(10, TimeUnit.SECONDS) shouldBe true
+          Thread.sleep(200) // let the call go unanswered
+          withClue("close() waited for the stuck registration") {
+            finishesWithin(5) { standby.close() } shouldBe true
+          }
+          withClue("ending the registration was recorded as a failure") { standby.exceptions.shouldBeEmpty() }
+          releaseA.countDown()
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "close() of a leader doesn't wait for an unreachable etcd to revoke its leases" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/close-leader-in-outage"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        val leader =
+          LeaderSelector(
+            client,
+            path,
+            object : LeaderSelectorListenerAdapter() {
+              override fun takeLeadership(selector: LeaderSelector) {
+                selector.waitUntilFinished()
+              }
+            },
+          ).start()
+        pollUntil(10.seconds) { leader.isLeader } shouldBe true
+        pollUntil(10.seconds) { LeaderSelector.getParticipants(etcd, path).isNotEmpty() } shouldBe true
+        client.isUnreachable.store(true)
+        // A revoke that etcd doesn't answer is pointless past the lease's TTL (2 s)
+        withClue("close() waited for the revokes") { finishesWithin(8) { leader.close() } shouldBe true }
+        withClue("the leases weren't revoked") { client.unansweredCalls.count { it == "revoke" } shouldBe 2 }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a candidate that may read but not write reports LOST, and leads once it may write" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/read-only"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        client.kvFaultStatus.store(Status.PERMISSION_DENIED)
+        client.refuseTxns.store(true)
+        val release = CountDownLatch(1)
+        LeaderSelector(client, path, blockingLeader(release)).start().use { selector ->
+          try {
+            withClue("a candidate that can't lead reports ${selector.connectionState}") {
+              pollUntil(10.seconds) { selector.connectionState == ConnectionState.LOST } shouldBe true
+            }
+            selector.isHealthy() shouldBe false
+            client.refuseTxns.store(false) // the role is granted write access
+            withClue("the candidate never recovered") { pollUntil(40.seconds) { selector.isLeader } shouldBe true }
+            withClue("a leader reports ${selector.connectionState}") { selector.isHealthy() shouldBe true }
+          } finally {
+            release.countDown()
+          }
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a standby reports LOST while it may only read, and recovers without a change of leader" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/read-only-standby"
+        etcd.deleteChildren(path)
+        val releaseA = CountDownLatch(1)
+        LeaderSelector(etcd, path, blockingLeader(releaseA)).start().use { a ->
+          pollUntil(10.seconds) { a.isLeader } shouldBe true
+          val client = HookedClient(etcd)
+          client.kvFaultStatus.store(Status.PERMISSION_DENIED)
+          client.refuseTxns.store(true)
+          LeaderSelector(client, path, LeaderSelectorListenerAdapter()).start().use { standby ->
+            withClue("a standby that can't take over reports ${standby.connectionState}") {
+              pollUntil(10.seconds) { standby.connectionState == ConnectionState.LOST } shouldBe true
+            }
+            // The leader key's changes, and the reads that find it held, say nothing about writes
+            etcd.deleteKey(ElectionPaths.leaderKey(path))
+            etcd.putValue(ElectionPaths.leaderKey(path), "someone")
+            Thread.sleep(2_000)
+            withClue("reads alone made the standby look healthy") { standby.isHealthy() shouldBe false }
+            client.refuseTxns.store(false) // the role is granted write access
+            withClue("the standby stayed LOST, though it may write now") {
+              pollUntil(40.seconds) { standby.isHealthy() } shouldBe true
+            }
+            LeaderSelector.getParticipants(etcd, path) shouldHaveSize 2
+          }
+          releaseA.countDown()
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a participant whose registration fails once is still listed" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/registration-retry"
+        etcd.deleteChildren(path)
+        val releaseA = CountDownLatch(1)
+        LeaderSelector(etcd, path, blockingLeader(releaseA)).start().use { a ->
+          pollUntil(10.seconds) { a.isLeader } shouldBe true
+          val client = HookedClient(etcd)
+          client.beforeTxn.store { throw StatusRuntimeException(Status.UNAVAILABLE.withDescription("leader changed")) }
+          LeaderSelector(client, path, LeaderSelectorListenerAdapter(), clientId = "listed").start().use {
+            withClue("a brief failure left the participant out for good") {
+              pollUntil(15.seconds) {
+                LeaderSelector.getParticipants(etcd, path).any { it.clientId == "listed" }
+              } shouldBe true
+            }
+          }
+          releaseA.countDown()
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a claim that fails because its lease expired isn't a refusal" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/lease-gone"
+        etcd.deleteChildren(path)
+        val releaseA = CountDownLatch(1)
+        val a = LeaderSelector(etcd, path, blockingLeader(releaseA)).start()
+        pollUntil(10.seconds) { a.isLeader } shouldBe true
+        val client = HookedClient(etcd)
+        val release = CountDownLatch(1)
+        val states = CopyOnWriteArrayList<ConnectionState>()
+        val b = LeaderSelector(client, path, blockingLeader(release), clientId = "next")
+        b.addConnectionStateListener { new, _ -> states += new }
+        b.start()
+        pollUntil(10.seconds) {
+          LeaderSelector.getParticipants(etcd, path).any { it.clientId == "next" }
+        } shouldBe true
+        client.beforeTxn.store {
+          throw StatusRuntimeException(Status.NOT_FOUND.withDescription("etcdserver: requested lease not found"))
+        }
+        releaseA.countDown()
+        a.close()
+        pollUntil(20.seconds) { b.isLeader } shouldBe true
+        withClue("an expired lease was reported as a lost connection") {
+          (ConnectionState.LOST in states) shouldBe false
+        }
+        release.countDown()
+        b.close()
+        etcd.deleteChildren(path)
       }
     }
 

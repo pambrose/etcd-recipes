@@ -28,12 +28,12 @@ import io.etcd.jetcd.Watch
 import io.etcd.jetcd.kv.DeleteResponse
 import io.etcd.jetcd.kv.GetResponse
 import io.etcd.jetcd.kv.TxnResponse
-import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.options.WatchOption
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.asString
+import io.etcd.recipes.common.grantedLease
 import io.etcd.recipes.common.pollUntil
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
@@ -110,7 +110,7 @@ class BarrierWithCountWatchRecoveryTests : StringSpec() {
         every { leaseClient } returns
           mockk<Lease> {
             every { grant(any()) } returns
-              CompletableFuture.completedFuture(mockk<LeaseGrantResponse> { every { id } returns 7L })
+              CompletableFuture.completedFuture(grantedLease(7L))
             every { keepAlive(7L, any()) } returns mockk<CloseableClient>(relaxed = true)
             every { revoke(any()) } returns CompletableFuture.completedFuture(mockk())
           }

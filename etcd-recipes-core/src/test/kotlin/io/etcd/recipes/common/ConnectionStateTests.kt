@@ -100,6 +100,34 @@ class ConnectionStateTests : StringSpec() {
       connector.connectionState shouldBe ConnectionState.CONNECTED
     }
 
+    "what a recipe reported lost keeps it LOST until it is regained" {
+      val connector = TestConnector()
+      val writes = Any()
+      connector.reportLost(writes)
+      connector.watchEvent(WatchRecoveryEvent.Suspended("/k", boom))
+      connector.watchEvent(WatchRecoveryEvent.Resubscribed("/k", 1L))
+      connector.connectionState shouldBe ConnectionState.LOST
+      connector.reportRegained(Any()) // something else
+      connector.connectionState shouldBe ConnectionState.LOST
+      connector.reportRegained(writes)
+      connector.connectionState shouldBe ConnectionState.RECONNECTED
+    }
+
+    "regaining what was never lost changes nothing" {
+      val connector = TestConnector()
+      connector.reportRegained(Any())
+      connector.connectionState shouldBe ConnectionState.CONNECTED
+    }
+
+    "a stream that is gone for good outlasts a loss that was regained" {
+      val connector = TestConnector()
+      val writes = Any()
+      connector.reportLost(writes)
+      connector.watchEvent(WatchRecoveryEvent.Failed("/k", boom))
+      connector.reportRegained(writes)
+      connector.connectionState shouldBe ConnectionState.LOST
+    }
+
     "a mirrored permanent LOST lasts until its connector reports that it is over" {
       val inner = TestConnector()
       val other = TestConnector()

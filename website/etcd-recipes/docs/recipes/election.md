@@ -65,11 +65,17 @@ participation lease run on internal threads. That has three consequences worth k
 
 - `close()` waits for a term in progress, however it was won, so when it returns the
   leader key is gone and `takeLeadership` is no longer running. A term that ignores
-  `waitUntilFinished()` / `isFinished` holds `close()` up until it returns.
+  `waitUntilFinished()` / `isFinished` holds `close()` up until it returns. An unreachable etcd
+  doesn't: `close()` ends the call in progress, and gives up revoking a lease after its TTL.
 - A term can't overlap another on the same selector.
 - An attempt that fails rather than loses (a lease grant refused, a transaction that timed
   out during an etcd blip) is retried, paced by the watch `RetryPolicy`, instead of
   leaving the election leaderless until someone else happens to run.
+
+A candidate whose role may read the election path but not write it can't lead. It reports `LOST`,
+even as a standby while another candidate leads, and keeps trying at the pace of the watch
+`RetryPolicy`, so it is back in the running soon after the role is fixed. (If the role may not
+read the path either, `start()` throws.)
 
 There are two constructors and they are the same constructor. The Kotlin one takes the
 callbacks as lambdas (`takeLeadershipBlock` / `relinquishLeadershipBlock`) and wraps them
@@ -220,12 +226,14 @@ latch's [`WatchResilience`](../resilience/index.md), which by default never give
 includes the first one: `start()` doesn't throw, and the latch joins the election once etcd is
 back. Meanwhile each failure is recorded in `exceptions` and `connectionState` is `SUSPENDED`.
 If a bounded policy gives up, the latch is out of the election for good and reports `LOST`. So it
-is, at once, when no retry could succeed: etcd refuses it (it has no permission on the election
-path, say), or the client is closed.
+is, at once, when no retry could succeed: etcd refuses it (it may not read the election path, say),
+or the client is closed. A latch that may read the path but not write it reports `LOST` as well,
+but stays in the election, and can lead once it may write.
 
 `close()` waits up to `closeJoinTimeout` (30 seconds by default) for the worker to finish
-before interrupting it. A term that is still starting is interrupted right away. Java sets it through the constructor that ends in
-`(closeJoinTimeout, unit)`, since the `Duration` parameter is hidden from Java.
+before interrupting it. A term that is still starting is interrupted right away. Java sets it
+through the constructor that ends in `(closeJoinTimeout, unit)`, since the `Duration` parameter is
+hidden from Java.
 
 ### Awaiting leadership
 

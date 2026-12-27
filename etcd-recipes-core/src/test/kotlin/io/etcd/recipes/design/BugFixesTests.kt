@@ -140,8 +140,8 @@ class BugFixesTests : StringSpec() {
 
     "fix #2: doClose source waits for a primed start's loader before closing the watcher" {
       val src = readSource("src/main/kotlin/io/etcd/recipes/cache/PathChildrenCache.kt")
-      val waitIdx = src.indexOf("attempt.complete.waitUntilTrue()")
-      val closeIdx = src.indexOf("watcher?.close()")
+      val waitIdx = src.indexOf("attempt.complete.waitUntilTrue(LISTENER_WAIT)")
+      val closeIdx = src.indexOf("watcher.also { watcher = null } }?.close()")
       // Both must be present and the wait must precede the close inside doClose.
       (waitIdx > 0) shouldBe true
       (closeIdx > 0) shouldBe true

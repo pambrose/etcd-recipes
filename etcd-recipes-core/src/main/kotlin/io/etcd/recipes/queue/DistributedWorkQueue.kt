@@ -53,7 +53,7 @@ import io.etcd.recipes.common.hasPassed
 import io.etcd.recipes.common.isLeaseNotFound
 import io.etcd.recipes.common.isRefusal
 import io.etcd.recipes.common.putOption
-import io.etcd.recipes.common.readWithin
+import io.etcd.recipes.common.rpcWithin
 import io.etcd.recipes.common.selfHealingKeepAlive
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
@@ -419,7 +419,7 @@ class DistributedWorkQueue
   private inline fun <T> reading(
     deadline: ComparableTimeMark?,
     read: (RpcResilience) -> T,
-  ): T = readWithin(resilience.rpc, deadline, read)
+  ): T = rpcWithin(resilience.rpc, deadline, read)
 
   private fun recordReceive(start: ComparableTimeMark) =
     resilience.metrics.recordQueue("receive", queuePath, start.elapsedNow())

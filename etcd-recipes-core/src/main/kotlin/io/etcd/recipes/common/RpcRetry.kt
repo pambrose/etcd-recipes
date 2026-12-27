@@ -66,6 +66,7 @@ internal fun <T> retryRpc(
     while (true) {
       attempt += 1
       try {
+        rpc.scope?.checkNotEnded()
         val result = op().awaitBounded(rpc) { e, _ -> throw e } // a timeout is a retriable failure
         failed = false
         return result
@@ -78,22 +79,39 @@ internal fun <T> retryRpc(
       }
       val delay = rpc.retryPolicy.nextDelay(attempt, start.elapsedNow())
         ?: throw EtcdRecipeRuntimeException("$opName failed after $attempt attempts", lastFailure)
-      if (delay > Duration.ZERO) {
-        try {
-          Thread.sleep(delay.inWholeMilliseconds)
-        } catch (e: InterruptedException) {
-          throw interrupted(opName, e)
-        }
-      }
+      if (delay > Duration.ZERO) backOff(rpc, opName, delay)
     }
   } finally {
     rpc.metrics.recordRpc(opName, start.elapsedNow(), attempt, failed)
   }
 }
 
-// Blocks on the future with the operation timeout applied; on timeout it cancels the
-// future and runs [onTimeout] (which must not return). No retry or metrics — pure await.
+// Sleeps for [delay], but no longer than the RPC's scope lasts.
+private fun backOff(
+  rpc: RpcResilience,
+  opName: String,
+  delay: Duration,
+) {
+  val scope = rpc.scope
+  try {
+    if (scope == null) Thread.sleep(delay.inWholeMilliseconds) else scope.pause(delay)
+  } catch (e: InterruptedException) {
+    throw interrupted(opName, e)
+  }
+}
+
+// Blocks on the future with the operation timeout applied, and no longer than the RPC's scope
+// lasts; on timeout it cancels the future and runs [onTimeout] (which must not return). No retry
+// or metrics — pure await.
 private fun <T> CompletableFuture<T>.awaitBounded(
+  rpc: RpcResilience,
+  onTimeout: (TimeoutException, Duration) -> Nothing,
+): T {
+  val scope = rpc.scope ?: return awaitAttempt(rpc, onTimeout)
+  return scope.awaitIn(this) { awaitAttempt(rpc, onTimeout) }
+}
+
+private fun <T> CompletableFuture<T>.awaitAttempt(
   rpc: RpcResilience,
   onTimeout: (TimeoutException, Duration) -> Nothing,
 ): T {

@@ -45,8 +45,8 @@ import io.etcd.recipes.common.getFirstChild
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.hasPassed
-import io.etcd.recipes.common.readWithin
 import io.etcd.recipes.common.recheckUntilAnswered
+import io.etcd.recipes.common.rpcWithin
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
 import io.etcd.recipes.common.watchOption
@@ -117,7 +117,7 @@ abstract class AbstractQueue(
   // [deadline] bounds the reads only: the delete that takes an item is never cut short, since
   // it could still commit after its caller had given up, and the item would be lost.
   private fun readHead(deadline: ComparableTimeMark?): Head =
-    readWithin(resilience.rpc, deadline) { rpc ->
+    rpcWithin(resilience.rpc, deadline) { rpc ->
       if (target == SortTarget.KEY) readKeyOrderHead(rpc) else readRevisionOrderHead(rpc)
     }
 

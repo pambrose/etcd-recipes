@@ -167,7 +167,7 @@ class RpcFailureClassificationTests : StringSpec() {
       val t =
         thread {
           Thread.currentThread().interrupt() // e.g. an executor shutdownNow() during cleanup
-          client.leaseRevoke(mockk<LeaseGrantResponse> { every { id } returns 42L }, quick())
+          client.leaseRevoke(grantedLease(42L), quick())
           interruptedAfter = Thread.currentThread().isInterrupted
         }
       t.join(TimeUnit.SECONDS.toMillis(10))

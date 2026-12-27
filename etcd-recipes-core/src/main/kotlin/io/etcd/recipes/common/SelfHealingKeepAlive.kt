@@ -81,6 +81,9 @@ class SelfHealingKeepAlive internal constructor(
     }
   private val closed = AtomicBoolean(false)
 
+  // A heal attempt's own RPCs, which close() would otherwise wait for
+  private val healRpcs = RpcScope()
+
   // Set when a transient stream error was reported; the next renewal reports the recovery
   private val transientlySuspended = AtomicBoolean(false)
   private val lock = Any() // guards registration + pendingAttempt against close() racing a heal
@@ -127,6 +130,7 @@ class SelfHealingKeepAlive internal constructor(
 
   override fun close() {
     if (!closed.compareAndSet(false, true)) return
+    healRpcs.end()
     synchronized(lock) {
       pendingAttempt?.cancel(false)
       registration?.close()
@@ -234,13 +238,13 @@ class SelfHealingKeepAlive internal constructor(
     if (closed.load()) return
     try {
       if (resumeIfStillAlive(expiredLeaseId)) return
-      val granted =
-        client.leaseClient
-          .grant(
-            ttl.toDouble(DurationUnit.SECONDS).toLong(),
-            resilience.healOperationTimeout.inWholeMilliseconds,
-            TimeUnit.MILLISECONDS,
-          ).get()
+      val granting =
+        client.leaseClient.grant(
+          ttl.toDouble(DurationUnit.SECONDS).toLong(),
+          resilience.healOperationTimeout.inWholeMilliseconds,
+          TimeUnit.MILLISECONDS,
+        )
+      val granted = healRpcs.awaitIn(granting) { granting.get() }
       if (!runEstablishForHeal(granted, expiredLeaseId)) return
       synchronized(lock) {
         if (closed.load()) {
@@ -256,6 +260,7 @@ class SelfHealingKeepAlive internal constructor(
       logger.info { "Lease healed: $expiredLeaseId -> ${granted.id} (attempt $attempt)" }
       emit(LeaseEvent.Restored(expiredLeaseId, granted.id))
     } catch (e: Throwable) {
+      if (closed.load()) return
       lastCause = e
       scheduleNextAttempt(expiredLeaseId)
     }
@@ -291,9 +296,10 @@ class SelfHealingKeepAlive internal constructor(
   @Suppress("TooGenericExceptionCaught")
   private fun renewOnce(leaseId: Long): Boolean =
     try {
-      client.leaseClient
-        .keepAliveOnce(leaseId)
-        .get(resilience.healOperationTimeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+      val renewing = client.leaseClient.keepAliveOnce(leaseId)
+      healRpcs.awaitIn(renewing) {
+        renewing.get(resilience.healOperationTimeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+      }
       true
     } catch (e: Exception) {
       if (e is InterruptedException || !e.isLastingRefusal()) throw e

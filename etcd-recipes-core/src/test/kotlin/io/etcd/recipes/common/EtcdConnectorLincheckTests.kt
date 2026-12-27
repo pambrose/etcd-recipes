@@ -46,6 +46,13 @@ class ReportingConnector : EtcdConnector(unusedClient) {
 /** The connection-state machine's operations, for Lincheck. */
 class ConnectionStateOperations {
   private val connector = ReportingConnector()
+  private val writes = Any()
+
+  @Operation
+  fun writesRefused() = connector.reportLost(writes)
+
+  @Operation
+  fun writesAccepted() = connector.reportRegained(writes)
 
   @Operation
   fun watchSuspended() = connector.watch(WatchRecoveryEvent.Suspended("/key", cause))
@@ -99,9 +106,9 @@ class RecordedExceptionOperations {
  * An [EtcdConnector]'s connection state and recorded exceptions are updated by every stream a
  * recipe runs (watch dispatchers, lease healers, the acquiring thread), concurrently. Lincheck
  * checks that concurrent updates and reads behave as if they ran one at a time, including a
- * permanent LOST that only a reset, or replacing the lost stream, clears. (Listener delivery runs on a JDK thread pool,
- * which Lincheck's model checker doesn't handle alongside test threads; ConnectorNotificationTests
- * covers its ordering.)
+ * permanent LOST that only a reset, replacing the lost stream, or regaining what was lost clears.
+ * (Listener delivery runs on a JDK thread pool, which Lincheck's model checker doesn't handle
+ * alongside test threads; ConnectorNotificationTests covers its ordering.)
  */
 class EtcdConnectorLincheckTests : StringSpec() {
   private fun modelChecking() = ModelCheckingOptions().iterations(30).invocationsPerIteration(500)

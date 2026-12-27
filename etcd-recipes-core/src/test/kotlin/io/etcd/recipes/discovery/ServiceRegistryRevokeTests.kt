@@ -24,9 +24,9 @@ import io.etcd.jetcd.Lease
 import io.etcd.jetcd.Txn
 import io.etcd.jetcd.kv.DeleteResponse
 import io.etcd.jetcd.kv.TxnResponse
-import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseRevokeResponse
 import io.etcd.jetcd.support.CloseableClient
+import io.etcd.recipes.common.grantedLease
 import io.kotest.core.spec.style.StringSpec
 import io.mockk.every
 import io.mockk.mockk
@@ -42,7 +42,7 @@ class ServiceRegistryRevokeTests : StringSpec() {
             val leaseId = 21L
             val lease = mockk<Lease>()
             every { lease.grant(any()) } returns
-                CompletableFuture.completedFuture(mockk<LeaseGrantResponse> { every { id } returns leaseId })
+                CompletableFuture.completedFuture(grantedLease(leaseId))
             every { lease.keepAlive(eq(leaseId), any()) } returns mockk<CloseableClient>(relaxed = true)
             every { lease.revoke(leaseId) } returns CompletableFuture.completedFuture(mockk<LeaseRevokeResponse>())
 

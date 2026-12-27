@@ -24,7 +24,9 @@ import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.finishesWithin
+import io.etcd.recipes.common.getChildCount
 import io.etcd.recipes.common.isKeyPresent
+import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.putValue
 import io.etcd.recipes.common.urls
 import io.grpc.Status
@@ -32,9 +34,16 @@ import io.grpc.StatusRuntimeException
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
+import io.kotest.matchers.comparables.shouldBeLessThan
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.types.shouldBeInstanceOf
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTime
 
 /**
  * A barrier must report an infrastructure failure as one. The barriers caught every
@@ -42,7 +51,7 @@ import kotlin.time.Duration.Companion.milliseconds
  * `setBarrier()` returned `false` ("another client holds the barrier") and
  * `waitOnBarrier` threw "Failed to set waitingPath" (documented as a key collision) when
  * etcd had in fact refused or failed the lease grant. A timed wait is over at its timeout,
- * though, whether or not etcd answers.
+ * though, and `close()` doesn't wait for the RPC in progress, whether or not etcd answers.
  */
 class BarrierInfrastructureFailureTests : StringSpec() {
   private val base = "/barriers/${javaClass.simpleName}"
@@ -104,6 +113,151 @@ class BarrierInfrastructureFailureTests : StringSpec() {
         DistributedBarrier(etcd, path, waitOnMissingBarriers = false).use { barrier ->
           barrier.waitOnBarrier(1.milliseconds) shouldBe true
         }
+      }
+    }
+
+    "a timed wait on a counted barrier returns close to its timeout when etcd is unreachable" {
+      connectToEtcd(urls) { etcd ->
+        val stages =
+          mapOf<String, (HookedClient, () -> Unit) -> Unit>(
+            "joining" to { client, cutOff -> client.beforeTxn.store(cutOff) },
+            "granting the lease" to { client, cutOff -> client.beforeLeaseGrant.store(cutOff) },
+            "registering" to { client, cutOff ->
+              client.beforeLeaseGrant.store { client.beforeTxn.store(cutOff) }
+            },
+            "checking" to { client, cutOff -> client.beforeGet.store(cutOff) },
+            "watching" to { client, cutOff -> client.afterWatch.store(cutOff) },
+          )
+        stages.forEach { (stage, arrange) ->
+          val path = "$base/counted-unreachable-${stage.filter { it.isLetter() }}"
+          etcd.deleteChildren(path)
+          val client = HookedClient(etcd)
+          DistributedBarrierWithCount(client, path, memberCount = 2).use { barrier ->
+            arrange(client) { client.isUnreachable.store(true) }
+            var waited: Result<Boolean>? = null
+            withClue("$stage: waitOnBarrier(500 ms) outlived its timeout") {
+              finishesWithin(5) { waited = runCatching { barrier.waitOnBarrier(500.milliseconds) } } shouldBe true
+            }
+            withClue("$stage: etcd was never cut off") { client.isUnreachable.load() shouldBe true }
+            withClue("$stage: waitOnBarrier threw ${waited!!.exceptionOrNull()}") { waited.getOrNull() shouldBe false }
+            client.isUnreachable.store(false)
+          }
+          etcd.deleteChildren(path)
+        }
+      }
+    }
+
+    "a counted barrier's timeout counts the time its setup takes" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/counted-slow-setup"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        DistributedBarrierWithCount(client, path, memberCount = 2).use { barrier ->
+          client.beforeLeaseGrant.store { Thread.sleep(1_500) }
+          val elapsed = measureTime { barrier.waitOnBarrier(2.seconds) shouldBe false }
+          withClue("a 2 s wait took $elapsed") { elapsed shouldBeLessThan 3.seconds }
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "the last member trips a counted barrier however short its timeout" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/counted-short-timeout"
+        etcd.deleteChildren(path)
+        DistributedBarrierWithCount(etcd, path, memberCount = 1).use { barrier ->
+          barrier.waitOnBarrier(1.milliseconds) shouldBe true
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a counted barrier's wait survives a brief failure while it joins or registers" {
+      connectToEtcd(urls) { etcd ->
+        // The transaction fails, or commits but its response is lost
+        val faults =
+          mapOf<String, (HookedClient) -> Unit>(
+            "refused" to { it.refuseKvCalls.store(1) },
+            "response lost" to { it.loseNextTxnResponse.store(true) },
+          )
+        faults.forEach { (fault, inject) ->
+          listOf("join", "register").forEach { stage ->
+            val path = "$base/counted-brief-${fault.first()}-$stage"
+            etcd.deleteChildren(path)
+            val client = HookedClient(etcd)
+            DistributedBarrierWithCount(client, path, memberCount = 1).use { barrier ->
+              if (stage == "join") inject(client) else client.beforeLeaseGrant.store { inject(client) }
+              val waited = runCatching { barrier.waitOnBarrier(20.seconds) }
+              withClue("$stage, $fault: the wait failed with ${waited.exceptionOrNull()}") {
+                waited.getOrNull() shouldBe true
+              }
+            }
+            withClue("$stage, $fault: keys were left behind") { etcd.getChildCount(path) shouldBe 0L }
+          }
+        }
+      }
+    }
+
+    "close() doesn't wait for a setBarrier() or removeBarrier() that is stuck on an unreachable etcd" {
+      connectToEtcd(urls) { etcd ->
+        val stages =
+          mapOf<String, (HookedClient, () -> Unit) -> Unit>(
+            "reading" to { client, cutOff -> client.beforeGet.store(cutOff) },
+            "granting the lease" to { client, cutOff -> client.beforeLeaseGrant.store(cutOff) },
+            "setting" to { client, cutOff -> client.beforeTxn.store(cutOff) },
+            "removing" to { client, cutOff -> client.beforeDelete.store(cutOff) },
+          )
+        stages.forEach { (stage, arrange) ->
+          val path = "$base/close-while-${stage.filter { it.isLetter() }}"
+          etcd.deleteKey(path)
+          val client = HookedClient(etcd)
+          val barrier = DistributedBarrier(client, path)
+          if (stage == "removing") barrier.setBarrier() shouldBe true
+          val stuck = CountDownLatch(1)
+          arrange(client) {
+            client.isUnreachable.store(true)
+            stuck.countDown()
+          }
+          val outcome = AtomicReference<Result<Boolean>?>(null)
+          thread(isDaemon = true) {
+            outcome.store(runCatching { if (stage == "removing") barrier.removeBarrier() else barrier.setBarrier() })
+          }
+          stuck.await(10, TimeUnit.SECONDS) shouldBe true
+          Thread.sleep(200) // let the call go unanswered
+          withClue("$stage: close() waited for the stuck call") {
+            finishesWithin(10) { barrier.close() } shouldBe true
+          }
+          withClue("$stage: the stuck call outlived close()") {
+            pollUntil(5.seconds) { outcome.load() != null } shouldBe true
+          }
+          withClue("$stage: the stuck call reported ${outcome.load()}") {
+            outcome.load()!!.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+          }
+          client.isUnreachable.store(false)
+          withClue("$stage: the barrier outlived close()") {
+            pollUntil(10.seconds) { !etcd.isKeyPresent(path) } shouldBe true
+          }
+        }
+      }
+    }
+
+    "a barrier set as close() begins is lifted by the time close() returns" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/set-during-close"
+        etcd.deleteKey(path)
+        val client = HookedClient(etcd)
+        val barrier = DistributedBarrier(client, path)
+        val closed = CountDownLatch(1)
+        client.beforeTxn.store {
+          thread(isDaemon = true) {
+            barrier.close()
+            closed.countDown()
+          }
+          Thread.sleep(300) // let close() begin
+        }
+        runCatching { barrier.setBarrier() }
+        closed.await(10, TimeUnit.SECONDS) shouldBe true
+        withClue("the barrier outlived close()") { etcd.isKeyPresent(path) shouldBe false }
       }
     }
 

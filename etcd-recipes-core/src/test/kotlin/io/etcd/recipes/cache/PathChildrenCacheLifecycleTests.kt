@@ -49,6 +49,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.seconds
@@ -66,7 +67,8 @@ import kotlin.time.Duration.Companion.seconds
  *   event from the other typed listeners;
  * - an unprimed start watches from the moment it was called, so no later child is missed;
  * - `close()` returns when the start was rejected by its executor, and when there was none, and
- *   doesn't wait for an unprimed start that is stuck on an unreachable etcd;
+ *   ends a start that is stuck on an unreachable etcd or that its executor never ran;
+ * - `close()` gives an INITIALIZED listener a limited time to return;
  * - a start that fails releases the threads waiting for it.
  */
 class PathChildrenCacheLifecycleTests : StringSpec() {
@@ -250,25 +252,100 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
       }
     }
 
-    "close() doesn't wait for an unprimed start that is stuck on an unreachable etcd" {
+    "close() ends a start that is stuck on an unreachable etcd" {
+      connectToEtcd(urls) { etcd ->
+        PathChildrenCache.StartMode.entries.forEach { mode ->
+          val client = HookedClient(etcd)
+          client.isUnreachable.store(true)
+          val cache = PathChildrenCache(client, "$base/close-while-starting-$mode")
+          val events = CopyOnWriteArrayList<PathChildrenCacheEvent>()
+          cache.addListener { events += it }
+          val started = AtomicReference<Result<Any>?>(null)
+          thread(isDaemon = true) { started.store(runCatching { cache.start(mode) }) }
+          pollUntil(10.seconds) { client.getOptions.isNotEmpty() } shouldBe true
+          val waited = AtomicReference<Result<Boolean>?>(null)
+          thread(isDaemon = true) { waited.store(runCatching { cache.waitOnStartComplete() }) }
+          Thread.sleep(300) // let it park
+
+          withClue("$mode: close() waited for the stuck start") {
+            finishesWithin(10) { cache.close() } shouldBe true
+          }
+          withClue("$mode: start() or waitOnStartComplete() outlived close()") {
+            pollUntil(5.seconds) { waited.load() != null && started.load() != null } shouldBe true
+          }
+          waited.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+          started.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+          withClue("$mode: a cache closed while it started is watching") { client.watchOptions.shouldBeEmpty() }
+          withClue("$mode: a cache closed before it loaded fired events") { events.shouldBeEmpty() }
+          withClue("$mode: ending the start was recorded as a failure") { cache.exceptions.shouldBeEmpty() }
+        }
+      }
+    }
+
+    "close() doesn't wait for a primed start that its executor hasn't run" {
       connectToEtcd(urls) { etcd ->
         val client = HookedClient(etcd)
-        client.hangKv.store(true)
-        val cache = PathChildrenCache(client, "$base/close-while-starting")
-        val started = AtomicReference<Result<Any>?>(null)
-        thread(isDaemon = true) { started.store(runCatching { cache.start(waitOnStartComplete = false) }) }
-        pollUntil(10.seconds) { client.getOptions.isNotEmpty() } shouldBe true
+        val pool = Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } }
+        val busy = CountDownLatch(1)
+        pool.execute { busy.await() }
+        val cache = PathChildrenCache(client, "$base/close-before-load", pool)
+        val events = CopyOnWriteArrayList<PathChildrenCacheEvent>()
+        cache.addListener { events += it }
+        cache.start(POST_INITIALIZED_EVENT, waitOnStartComplete = false)
         val waited = AtomicReference<Result<Boolean>?>(null)
         thread(isDaemon = true) { waited.store(runCatching { cache.waitOnStartComplete() }) }
         Thread.sleep(300) // let it park
-
-        withClue("close() waited for the stuck start") { finishesWithin(10) { cache.close() } shouldBe true }
+        withClue("close() waited for a load that never ran") { finishesWithin(3) { cache.close() } shouldBe true }
         withClue("waitOnStartComplete() outlived close()") {
           pollUntil(5.seconds) { waited.load() != null } shouldBe true
         }
         waited.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
-        withClue("a start that hasn't finished reported ${started.load()}") { started.load() shouldBe null }
-        client.watchOptions.size shouldBe 0
+
+        busy.countDown() // the load runs after all
+        pool.shutdown()
+        pool.awaitTermination(10, TimeUnit.SECONDS) shouldBe true
+        withClue("a closed cache fired INITIALIZED") { events.shouldBeEmpty() }
+        withClue("a closed cache is watching") { client.watchOptions.shouldBeEmpty() }
+      }
+    }
+
+    "close() doesn't wait for good for an INITIALIZED listener, nor leak the watch" {
+      connectToEtcd(urls) { etcd ->
+        val client = HookedClient(etcd)
+        val cache = PathChildrenCache(client, "$base/slow-initialized")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        cache.addListener { event ->
+          if (event.type == INITIALIZED) {
+            entered.countDown()
+            release.await()
+          }
+        }
+        cache.start(POST_INITIALIZED_EVENT, waitOnStartComplete = false)
+        entered.await(10, TimeUnit.SECONDS) shouldBe true
+        withClue("close() waited for good for the listener") { finishesWithin(10) { cache.close() } shouldBe true }
+        release.countDown() // the load goes on to its watch
+        Thread.sleep(1_000)
+        withClue("a closed cache is watching") { client.watchOptions.shouldBeEmpty() }
+      }
+    }
+
+    "close() waits for an INITIALIZED listener that returns soon" {
+      connectToEtcd(urls) { client ->
+        val cache = PathChildrenCache(client, "$base/brief-initialized")
+        val entered = CountDownLatch(1)
+        val returned = AtomicBoolean(false)
+        cache.addListener { event ->
+          if (event.type == INITIALIZED) {
+            entered.countDown()
+            Thread.sleep(1_000)
+            returned.store(true)
+          }
+        }
+        cache.start(POST_INITIALIZED_EVENT, waitOnStartComplete = false)
+        entered.await(10, TimeUnit.SECONDS) shouldBe true
+        cache.close()
+        withClue("close() returned while a listener was still running") { returned.load() shouldBe true }
       }
     }
 

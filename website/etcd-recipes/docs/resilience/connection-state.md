@@ -58,6 +58,9 @@ service registration is a stream you can replace: `ServiceDiscovery` leaves `LOS
 lost service is registered again or unregistered. A lock loss (`Expired`) does not stick; the
 next acquisition's lease reports afresh.
 
+A `LeaderSelector` whose role may not write the election path is `LOST` too, though its watch
+reports no trouble: it can't lead. That lasts until etcd accepts a write from it again.
+
 A recipe built from other recipes reports theirs as its own: a `LeaderLatch` its
 current term's selector, a `ServiceProvider` its cache.
 

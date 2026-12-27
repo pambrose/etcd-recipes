@@ -22,10 +22,10 @@ import io.etcd.jetcd.Client
 import io.etcd.jetcd.KV
 import io.etcd.jetcd.Lease
 import io.etcd.jetcd.kv.PutResponse
-import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.lease.LeaseRevokeResponse
 import io.etcd.jetcd.support.CloseableClient
+import io.etcd.recipes.common.grantedLease
 import io.etcd.recipes.common.pollUntil
 import io.grpc.stub.StreamObserver
 import io.kotest.core.spec.style.StringSpec
@@ -49,7 +49,7 @@ class TransientKeyValueKeepAliveErrorTests : StringSpec() {
 
             val leaseMock = mockk<Lease>()
             every { leaseMock.grant(any()) } returns
-                CompletableFuture.completedFuture(mockk<LeaseGrantResponse> { every { id } returns leaseId })
+                CompletableFuture.completedFuture(grantedLease(leaseId))
             every {
                 leaseMock.keepAlive(eq(leaseId), capture(observerSlot))
             } returns mockk<CloseableClient>(relaxed = true)

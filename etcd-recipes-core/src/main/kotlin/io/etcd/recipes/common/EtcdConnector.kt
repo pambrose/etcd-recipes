@@ -46,6 +46,17 @@ open class EtcdConnector(
 
   internal val isClosed: Boolean get() = closeCalled.load()
 
+  /** The RPCs that [close] ends, by running under [closableRpc]. */
+  internal val closableRpcs = RpcScope()
+
+  /**
+   * This recipe's RPC budget for work that has no use once it is closed. [close] ends these calls
+   * rather than wait for them, so anything it has to wait for (a thread it joins, a caller holding
+   * this instance's monitor) must make its RPCs under this. Cleanup must not: see
+   * [RpcResilience.forCleanup].
+   */
+  internal val closableRpc: RpcResilience = resilience.rpc.until(closableRpcs)
+
   protected fun checkCloseNotCalled() {
     if (closeCalled.load()) throw EtcdRecipeRuntimeException("close() already called")
   }
@@ -184,11 +195,11 @@ open class EtcdConnector(
   // order they happened. Also guards goneForGood.
   private val transitionLock = Any()
 
-  // Whose streams are gone for good (watch recovery or lease healing abandoned, or a failed
-  // start): this connector's own, or those of one it mirrors (forwardHealthOf). While there is
-  // any, the state stays LOST whatever the other streams report: a later RECONNECTED from a
-  // healthy stream would otherwise mask a dead one.
-  private val goneForGood = mutableListOf<EtcdConnector>()
+  // What is lost, whatever the streams report: this connector's streams that are gone for good
+  // (watch recovery or lease healing abandoned, or a failed start), those of one it mirrors
+  // (forwardHealthOf), and what reportLost() was told of. While there is any, the state stays
+  // LOST: a later RECONNECTED from a healthy stream would otherwise mask it.
+  private val goneForGood = mutableListOf<Any>()
 
   /** Whether this connector reported a LOST that its streams' events don't clear. */
   internal val isLostForGood: Boolean get() = synchronized(transitionLock) { goneForGood.isNotEmpty() }
@@ -247,6 +258,19 @@ open class EtcdConnector(
     synchronized(transitionLock) {
       goneForGood.removeIf { it === this }
       if (connectionState != ConnectionState.CONNECTED) transitionTo(remaining)
+    }
+  }
+
+  /**
+   * Reports [ConnectionState.LOST] for [what] this recipe can't do without (etcd refuses its
+   * writes, say) while its streams are healthy. It lasts until [reportRegained], or a restart.
+   */
+  internal fun reportLost(what: Any) = transitionTo(ConnectionState.LOST, forGood = true, source = what)
+
+  /** Ends the loss of [what], if [reportLost] reported it. */
+  internal fun reportRegained(what: Any) {
+    synchronized(transitionLock) {
+      if (goneForGood.removeIf { it === what }) transitionTo(ConnectionState.RECONNECTED)
     }
   }
 
@@ -326,7 +350,7 @@ open class EtcdConnector(
   private fun transitionTo(
     newState: ConnectionState,
     forGood: Boolean = false,
-    source: EtcdConnector = this,
+    source: Any = this,
   ) {
     // Change and queue the notification under one lock, so listeners (on the notifier thread)
     // see changes in the order they happened. Equal states are dropped, so repeated Suspended
@@ -371,10 +395,15 @@ open class EtcdConnector(
 
   // Template-method close: idempotency is enforced here so subclasses cannot
   // forget to guard against double-close. Subclasses override doClose() for
-  // their cleanup. @Synchronized preserves mutual exclusion with other
-  // @Synchronized methods on the same instance (matches prior contract).
-  @Synchronized
+  // their cleanup. The monitor preserves mutual exclusion with their @Synchronized
+  // methods. Ending the RPCs comes before it: a method stuck in one may hold it.
   final override fun close() {
+    closableRpcs.end()
+    closeOnce()
+  }
+
+  @Synchronized
+  private fun closeOnce() {
     if (!closeCalled.compareAndSet(false, true)) return
     try {
       doClose()

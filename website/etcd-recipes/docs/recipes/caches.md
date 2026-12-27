@@ -211,7 +211,8 @@ If the snapshot can't be loaded (etcd unreachable past the RPC budget, say), the
 never starts watching, so it would never update. Rather than present that as a healthy,
 empty cache, it fails: `start()` with the default wait throws
 `EtcdRecipeRuntimeException`, as does `waitOnStartComplete()`, `connectionState` moves to
-`LOST`, and no `INITIALIZED` fires.
+`LOST`, and no `INITIALIZED` fires. Closing the cache from another thread ends a load that is
+still waiting for etcd.
 
 ### Reading
 

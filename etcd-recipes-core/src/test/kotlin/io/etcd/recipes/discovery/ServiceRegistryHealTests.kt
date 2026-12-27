@@ -24,10 +24,10 @@ import io.etcd.jetcd.Lease
 import io.etcd.jetcd.Txn
 import io.etcd.jetcd.kv.DeleteResponse
 import io.etcd.jetcd.kv.TxnResponse
-import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.recipes.common.LeaseEvent
+import io.etcd.recipes.common.grantedLease
 import io.etcd.recipes.common.leaseNotFound
 import io.etcd.recipes.common.pollUntil
 import io.grpc.stub.StreamObserver
@@ -61,12 +61,12 @@ class ServiceRegistryHealTests : StringSpec() {
           mockk<Lease> {
             every { grant(any()) } answers {
               CompletableFuture.completedFuture(
-                mockk<LeaseGrantResponse> { every { id } returns nextId.fetchAndIncrement() },
+                grantedLease(nextId.fetchAndIncrement()),
               )
             }
             every { grant(any(), any(), any()) } answers {
               CompletableFuture.completedFuture(
-                mockk<LeaseGrantResponse> { every { id } returns nextId.fetchAndIncrement() },
+                grantedLease(nextId.fetchAndIncrement()),
               )
             }
             every { keepAlive(any(), any()) } answers {
