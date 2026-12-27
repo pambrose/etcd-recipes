@@ -36,7 +36,7 @@ import java.util.concurrent.CompletableFuture
  * lease grant returns [leaseId]. Drives a recipe's "lease granted, then CAS fails"
  * path so a test can assert the lease is revoked. Expose [lease] so the caller can
  * `verify { lease.revoke(leaseId) }`. A failed transaction's `Else` read finds a key
- * created at revision 1.
+ * created at revision 1; a plain read finds none.
  */
 internal class FailingLeaseMocks(
   val leaseId: Long,
@@ -58,7 +58,18 @@ internal class FailingLeaseMocks(
         every { txn.Else(*anyVararg()) } returns txn
         every { txn.commit() } returns CompletableFuture.completedFuture(failedTxn)
 
-        val kv = mockk<KV> { every { txn() } returns txn }
+        // Presence checks are count-only reads: no key is there
+        val absent =
+            mockk<GetResponse> {
+                every { kvs } returns emptyList()
+                every { isMore } returns false
+                every { count } returns 0L
+            }
+        val kv =
+            mockk<KV> {
+                every { txn() } returns txn
+                every { get(any(), any()) } returns CompletableFuture.completedFuture(absent)
+            }
 
         val granted = mockk<LeaseGrantResponse> { every { id } returns leaseId }
         every { lease.grant(any()) } returns CompletableFuture.completedFuture(granted)

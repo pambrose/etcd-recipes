@@ -22,13 +22,23 @@ import io.etcd.jetcd.ByteSequence
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.Watch
 import io.etcd.jetcd.options.WatchOption
+import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RetryPolicy
+import io.etcd.recipes.common.WatchResilience
+import io.etcd.recipes.common.pollUntil
+import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.concurrent.thread
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Anchoring contract for [WaiterSupport]. A DELETE-watch created without a start revision
@@ -48,11 +58,13 @@ class WaiterSupportTests : StringSpec() {
   /** Captures the [WatchOption] of every subscribe the watcher under test makes. */
   private class WatchMocks {
     val options = CopyOnWriteArrayList<WatchOption>()
+    val listeners = CopyOnWriteArrayList<Watch.Listener>()
 
     val watch: Watch =
       mockk {
         every { watch(any<ByteSequence>(), any<WatchOption>(), any<Watch.Listener>()) } answers {
           options += secondArg<WatchOption>()
+          listeners += thirdArg<Watch.Listener>()
           mockk<Watch.Watcher>(relaxed = true)
         }
       }
@@ -111,6 +123,39 @@ class WaiterSupportTests : StringSpec() {
       mocks.options[0].revision shouldBe 201L
       mocks.options[0].isPrefix shouldBe true
       mocks.options[0].isNoPut shouldBe true
+    }
+
+    // The awaited DELETE was compacted away while the stream was dead, so only the recheck after
+    // the recovery can wake the waiter. A recheck that failed was logged and never repeated.
+    "a recheck that fails after a watch recovery is repeated until it gets an answer" {
+      val mocks = WatchMocks()
+      val checks = AtomicInt(0)
+      val quick = ResilienceConfig(watch = WatchResilience(RetryPolicy.bounded(20, 10.milliseconds)))
+      val waiter =
+        thread(isDaemon = true) {
+          WaiterSupport.awaitPrefixDeletion(
+            mocks.client,
+            "/sem/holders/",
+            quick,
+            CountDownLatch(1),
+            deadline = null,
+            observedRevision = 200L,
+            shouldWake = {
+              when (checks.incrementAndFetch()) {
+                1 -> false // before the park: the permit is still taken
+                2, 3 -> throw EtcdRecipeRuntimeException("etcd unavailable again")
+                else -> true
+              }
+            },
+            reportRecovery = {},
+            recordException = {},
+          )
+        }
+      pollUntil(5.seconds) { checks.load() == 1 } shouldBe true
+      mocks.listeners.first().onError(RuntimeException("fatal watch error"))
+      mocks.listeners.first().onCompleted()
+      waiter.join(10_000)
+      withClue("the waiter stayed parked after a failed recheck") { waiter.isAlive shouldBe false }
     }
   }
 }

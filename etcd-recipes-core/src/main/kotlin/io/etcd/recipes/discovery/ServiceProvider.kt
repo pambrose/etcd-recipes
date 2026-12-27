@@ -88,7 +88,7 @@ class ServiceProvider
     }
 
     /**
-     * All registered instances: cache-backed once [start]ed, a direct GET otherwise. Either
+     * All registered instances, disabled ones included: cache-backed once [start]ed, a direct GET otherwise. Either
      * way, an entry that doesn't decode is skipped and recorded in [exceptions].
      */
     fun getAllInstances(): List<ServiceInstance> =
@@ -100,26 +100,26 @@ class ServiceProvider
         }
 
     /**
-     * Selects one available instance via the configured [strategy]. Throws the typed
-     * [EtcdRecipeException] (naming the service) when nothing is available — whether none
-     * are registered or all have been ejected by [noteError].
+     * Selects one available instance via the configured [strategy]: one that is
+     * [enabled][ServiceInstance.enabled] and not ejected by [noteError]. Throws the typed
+     * [EtcdRecipeException] (naming the service) when there is none.
      */
     @Throws(EtcdRecipeException::class)
     fun getInstance(): ServiceInstance =
       strategy.select(availableInstances())
         ?: throw EtcdRecipeException("No instances available for service $serviceName")
 
-    // getAllInstances() minus instances still inside their down window.
+    // getAllInstances() minus disabled instances and those still inside their down window.
     private fun availableInstances(): List<ServiceInstance> {
       val all = getAllInstances()
-      if (down.isEmpty()) return all
+      if (down.isEmpty()) return all.filter { it.enabled }
       // Forget instances that are gone or whose entry has lapsed. computeIfPresent keeps each
       // decision atomic with a noteError() on the same instance, so a fresh ejection survives.
       val present = all.toHashSet()
       down.keys.forEach { instance ->
         down.computeIfPresent(instance) { _, entry -> entry.takeUnless { instance !in present || it.isLapsed() } }
       }
-      return all.filterNot { isDown(it) }
+      return all.filter { it.enabled && !isDown(it) }
     }
 
     /**

@@ -21,9 +21,8 @@ package io.etcd.recipes.barrier
 import io.etcd.jetcd.ByteSequence
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.KV
-import io.etcd.jetcd.Txn
 import io.etcd.jetcd.Watch
-import io.etcd.jetcd.kv.TxnResponse
+import io.etcd.jetcd.kv.GetResponse
 import io.etcd.jetcd.options.WatchOption
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
@@ -51,11 +50,12 @@ import kotlin.time.Duration.Companion.seconds
  */
 class BarrierWatchRecoveryTests : StringSpec() {
   /**
-   * The barrier's presence is probed via CAS transactions (isKeyPresent). The first
-   * [presentProbes] probes report the barrier present; later ones report it absent.
+   * The barrier's presence is probed by reads of its key. The first [presentProbes] probes
+   * report the barrier present; later ones report it absent. Probe [failedProbe] fails.
    */
   private class BarrierMocks(
     private val presentProbes: Int,
+    private val failedProbe: Int = -1,
   ) {
     val listeners = CopyOnWriteArrayList<Watch.Listener>()
     val options = CopyOnWriteArrayList<WatchOption>()
@@ -65,18 +65,19 @@ class BarrierWatchRecoveryTests : StringSpec() {
       mockk {
         every { kvClient } returns
           mockk<KV> {
-            every { txn() } answers {
-              val present = probeCount.incrementAndFetch() <= presentProbes
-              mockk<Txn> {
-                every { If(*anyVararg()) } returns this
-                every { Then(*anyVararg()) } returns this
-                every { commit() } returns
-                  CompletableFuture.completedFuture(
-                    mockk<TxnResponse> {
-                      every { isSucceeded } returns present
-                      every { header } returns mockk { every { revision } returns OBSERVED_REV }
-                    },
-                  )
+            every { get(any<ByteSequence>(), any()) } answers {
+              val probe = probeCount.incrementAndFetch()
+              if (probe == failedProbe) {
+                CompletableFuture.failedFuture(IllegalStateException("etcd unavailable again"))
+              } else {
+                CompletableFuture.completedFuture(
+                  mockk<GetResponse> {
+                    every { kvs } returns emptyList()
+                    every { isMore } returns false
+                    every { count } returns if (probe <= presentProbes) 1L else 0L
+                    every { header } returns mockk { every { revision } returns OBSERVED_REV }
+                  },
+                )
               }
             }
           }
@@ -136,6 +137,20 @@ class BarrierWatchRecoveryTests : StringSpec() {
 
         pollUntil(10.seconds) { released.load() != null || error.load() != null } shouldBe true
         error.load() shouldBe null
+        released.load() shouldBe true
+        waiter.join(5_000)
+      }
+    }
+
+    "waiter releases although the first re-probe after a recovery fails" {
+      // Probe #1 (wait start): present. #2 (the recovery recheck) fails. Later ones: absent.
+      val mocks = BarrierMocks(presentProbes = 1, failedProbe = 2)
+      val released = AtomicReference<Boolean?>(null)
+      DistributedBarrier(mocks.client, "/barrier/recovery").use { barrier ->
+        val waiter = thread(isDaemon = true) { released.store(barrier.waitOnBarrier(1.minutes)) }
+        pollUntil(5.seconds) { mocks.listeners.size == 1 } shouldBe true
+        mocks.listeners.first().die()
+        pollUntil(10.seconds) { released.load() != null } shouldBe true
         released.load() shouldBe true
         waiter.join(5_000)
       }

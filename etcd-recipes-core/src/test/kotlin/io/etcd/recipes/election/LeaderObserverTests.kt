@@ -19,10 +19,16 @@
 package io.etcd.recipes.election
 
 import com.pambrose.common.concurrent.BooleanMonitor
+import io.etcd.recipes.common.EtcdRecipeRuntimeException
+import io.etcd.recipes.common.HookedClient
+import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RetryPolicy
+import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.urls
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
 import java.util.concurrent.CopyOnWriteArrayList
@@ -66,6 +72,23 @@ class LeaderObserverTests : StringSpec() {
           release.set(true)
           led.set(true)
           latch.close()
+        }
+      }
+    }
+
+    "a start that fails can be tried again" {
+      connectToEtcd(urls) { etcd ->
+        val electionPath = "$path/retry-start"
+        val client = HookedClient(etcd)
+        val resilience = ResilienceConfig(rpc = RpcResilience(RetryPolicy.never))
+        LeaderObserver(client, electionPath, resilience).use { observer ->
+          client.refuseKvCalls.store(1) // etcd is unreachable as the service boots
+          shouldThrow<EtcdRecipeRuntimeException> { observer.start() }
+          observer.start()
+          LeaderLatch(etcd, electionPath, clientId = "late-leader").start().use {
+            pollUntil(20.seconds) { observer.currentLeader == "late-leader" } shouldBe true
+          }
+          shouldThrow<EtcdRecipeRuntimeException> { observer.start() } // still one-shot once started
         }
       }
     }

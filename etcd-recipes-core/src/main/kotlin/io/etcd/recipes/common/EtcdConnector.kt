@@ -27,8 +27,9 @@ import org.slf4j.MDC
 import java.io.Closeable
 import java.util.Collections.synchronizedList
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.AtomicReference
@@ -149,12 +150,16 @@ open class EtcdConnector(
   // Listener callbacks run here, one at a time, in the order they were reported: never on the
   // reporting thread, which can be jetcd's event loop (lease keep-alive callbacks), where a
   // listener that blocks or makes an RPC would stall every lease and watch on the client.
-  private val notifierDelegate =
-    lazy {
-      Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "etcd-recipe-notifier").apply { isDaemon = true }
-      }
-    }
+  // Never shut down, since a restarted recipe needs it again (see notifierOpen); its thread
+  // ends by itself when idle.
+  private val notifier by lazy {
+    ThreadPoolExecutor(1, 1, NOTIFIER_IDLE_SECS, TimeUnit.SECONDS, LinkedBlockingQueue()) { runnable ->
+      Thread(runnable, "etcd-recipe-notifier").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+  }
+
+  // False from the end of close() until a reusable recipe's next start
+  private val notifierOpen = AtomicBoolean(true)
 
   /**
    * Runs [task] on this connector's notifier thread, after everything queued before it. Recipes
@@ -162,11 +167,10 @@ open class EtcdConnector(
    * and interrupt run from jetcd's lease callback). A task queued after [close] is dropped.
    */
   protected fun notifyAsync(task: () -> Unit) {
-    try {
-      notifierDelegate.value.execute { withRecipeLoggingContext(task) }
-    } catch (e: RejectedExecutionException) {
-      logger.debug(e) { "Notification dropped: $exceptionContext is closed" }
-    }
+    if (notifierOpen.load())
+      notifier.execute { withRecipeLoggingContext(task) }
+    else
+      logger.debug { "Notification dropped: $exceptionContext is closed" }
   }
 
   protected fun checkStartCalled() {
@@ -215,9 +219,11 @@ open class EtcdConnector(
   /**
    * Returns [connectionState] to [ConnectionState.CONNECTED] when a reusable recipe starts a
    * new cycle, so it does not report the previous cycle's LOST (even one that was otherwise
-   * permanent). Listeners see the transition.
+   * permanent). Listeners see the transition, and are notified again if [close] ended the
+   * previous cycle.
    */
   protected fun resetConnectionState() {
+    notifierOpen.store(true)
     synchronized(transitionLock) {
       lostForGood = false
       transitionTo(ConnectionState.CONNECTED)
@@ -348,7 +354,7 @@ open class EtcdConnector(
       doClose()
     } finally {
       // Notifications already queued (including doClose()'s own) still run; later ones drop
-      if (notifierDelegate.isInitialized()) notifierDelegate.value.shutdown()
+      notifierOpen.store(false)
     }
   }
 
@@ -357,6 +363,7 @@ open class EtcdConnector(
   companion object {
     private val logger = KotlinLogging.logger {}
     internal const val TOKEN_LENGTH = 7
+    private const val NOTIFIER_IDLE_SECS = 10L
 
     /** How many exceptions [exceptions] keeps; older ones count in [droppedExceptionCount]. */
     const val MAX_RECORDED_EXCEPTIONS = 100

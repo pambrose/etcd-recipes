@@ -22,16 +22,25 @@ import io.etcd.jetcd.Client
 import io.etcd.jetcd.KV
 import io.etcd.jetcd.KeyValue
 import io.etcd.jetcd.kv.GetResponse
+import io.etcd.jetcd.options.LeaseOption
 import io.etcd.jetcd.watch.WatchEvent.EventType
 import io.etcd.recipes.cache.PathChildrenCache
 import io.etcd.recipes.cache.PathChildrenCacheEvent
+import io.etcd.recipes.common.ConnectionState
+import io.etcd.recipes.common.EtcdRecipeException
+import io.etcd.recipes.common.HookedClient
+import io.etcd.recipes.common.LeaseResilience
+import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RetryPolicy
 import io.etcd.recipes.common.appendToPath
 import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
+import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.putValue
 import io.etcd.recipes.common.urls
+import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
@@ -55,7 +64,9 @@ import kotlin.time.Duration.Companion.seconds
  *   are gone or whose window has lapsed;
  * - the façade doesn't keep closed caches and providers, `queryForNames()` returns service
  *   names, an unstarted cache closes quietly, and a cache's own start worker doesn't keep
- *   the JVM alive.
+ *   the JVM alive;
+ * - the façade reports a registration it lost, a disabled instance gets no traffic, and a
+ *   malformed instance fails a lookup with the exception the lookup declares.
  */
 class DiscoveryRobustnessTests : StringSpec() {
   private val base = "/discovery/${javaClass.simpleName}"
@@ -258,6 +269,78 @@ class DiscoveryRobustnessTests : StringSpec() {
           pollUntil(10.seconds) { daemon.load() != null } shouldBe true
           withClue("the start worker would keep the JVM alive") { daemon.load() shouldBe true }
         }
+      }
+    }
+
+    "the façade reports a registration whose lease could not be healed" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/lost-registration"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        client.stallKeepAlives.store(true)
+        val resilience = ResilienceConfig(lease = LeaseResilience.DISABLED)
+        ServiceDiscovery(client, path, resilienceConfig = resilience).use { sd ->
+          sd.registerService(serviceInstance("svc", "payload"))
+          client.stalledKeepAlives.single().onCompleted() // the lease outlived its TTL unrenewed
+          withClue("the façade still reported ${sd.connectionState}") {
+            pollUntil(10.seconds) { sd.connectionState == ConnectionState.LOST } shouldBe true
+          }
+          sd.isHealthy() shouldBe false
+          pollUntil(5.seconds) { sd.hasExceptions } shouldBe true
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a registration whose lease etcd still holds for under a second is kept" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/last-second"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        val quickHeals = LeaseResilience(RetryPolicy.bounded(maxAttempts = 20, delay = 10.milliseconds))
+        client.stallKeepAlives.store(true)
+        ServiceDiscovery(client, path, resilienceConfig = ResilienceConfig(lease = quickHeals)).use { sd ->
+          val service = serviceInstance("svc", "payload")
+          sd.registerService(service)
+          val key = path.appendToPath("names/svc/${service.id}")
+          val lease = etcd.getResponse(key).kvs.single().lease
+          // etcd rounds the remaining TTL down, so it says 0 while the lease and key are alive
+          pollUntil(5.seconds, 10.milliseconds) {
+            etcd.leaseClient.timeToLive(lease, LeaseOption.DEFAULT).get().ttl <= 0L
+          } shouldBe true
+          client.stallKeepAlives.store(false) // the link is back
+          client.stalledKeepAlives.single().onCompleted()
+          Thread.sleep(6_000) // well past the first lease's life
+          withClue("the instance is gone from etcd for good") { etcd.getResponse(key).kvs.size shouldBe 1 }
+          sd.isHealthy() shouldBe true
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a provider never selects a disabled instance" {
+      val enabled = serviceInstance("svc", "enabled")
+      val draining = serviceInstance("svc", "draining").apply { this.enabled = false }
+      val both = clientServing(["enabled" to enabled.toJson(), "draining" to draining.toJson()])
+      ServiceProvider(both, "/services/names", "svc", RoundRobinStrategy()).let { provider ->
+        List(6) { provider.getInstance() }.toSet() shouldBe setOf(enabled)
+        provider.getAllInstances() shouldContainExactlyInAnyOrder [enabled, draining]
+      }
+      val onlyDraining = clientServing(["draining" to draining.toJson()])
+      shouldThrow<EtcdRecipeException> { ServiceProvider(onlyDraining, "/services/names", "svc").getInstance() }
+    }
+
+    "queryForInstance reports a malformed instance with the exception it declares" {
+      connectToEtcd(urls) { client ->
+        val path = "$base/malformed-lookup"
+        client.deleteChildren(path)
+        client.putValue(path.appendToPath("names/svc/bad"), "not json")
+        ServiceDiscovery(client, path).use { sd ->
+          val failure = shouldThrow<EtcdRecipeException> { sd.queryForInstance("svc", "bad") }
+          failure.message.orEmpty() shouldContain "svc/bad"
+          (failure.cause is IllegalArgumentException) shouldBe true
+        }
+        client.deleteChildren(path)
       }
     }
   }

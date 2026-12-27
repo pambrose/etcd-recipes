@@ -47,6 +47,14 @@ class RpcResilience
   ) {
     fun withMetrics(metrics: EtcdMetrics): RpcResilience = RpcResilience(retryPolicy, operationTimeout, metrics)
 
+    // Here rather than at its caller in Deadlines.kt: with a constructor call in a file compiled
+    // before this one, Kotlin 2.5.0 leaves out some of the constructor's @JvmOverloads variants,
+    // which Java clients use (make api-check notices).
+    internal fun withBudget(
+      retryPolicy: RetryPolicy,
+      operationTimeout: Duration,
+    ): RpcResilience = RpcResilience(retryPolicy, operationTimeout, metrics)
+
     companion object {
       @JvmField
       val DEFAULT = RpcResilience()

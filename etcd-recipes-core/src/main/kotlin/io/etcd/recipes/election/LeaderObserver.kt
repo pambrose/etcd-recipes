@@ -84,11 +84,14 @@ constructor(
     listeners -= listener
   }
 
+  /**
+   * Starts observing. Throws [EtcdRecipeRuntimeException] when etcd can't be reached; the
+   * observer is then still unstarted, so this can be tried again. Otherwise one-shot.
+   */
   @Synchronized
   fun start(): LeaderObserver {
     checkCloseNotCalled()
-    if (!startCalled.compareAndSet(false, true))
-      throw EtcdRecipeRuntimeException("start() already called")
+    if (startCalled.load()) throw EtcdRecipeRuntimeException("start() already called")
     // Seed the snapshot: a listener registered before start() reads currentLeader; only
     // CHANGES (PUT/DELETE) fire callbacks, so no synthetic take/relinquish is emitted. The
     // watch starts just past the seed read, so a hand-off during setup is still delivered.
@@ -112,6 +115,7 @@ constructor(
           }
         }
       }
+    startCalled.store(true)
     startThreadComplete.set(true)
     return this
   }

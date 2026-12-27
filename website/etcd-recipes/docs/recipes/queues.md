@@ -141,6 +141,10 @@ Their keys embed the argument index instead, and a take picks the lowest key amo
 entries at the head's revision, which is what keeps within-batch order equal to argument
 order (etcd's own sort doesn't promise a stable order among equal revisions).
 
+One transaction also means a size limit: etcd's `--max-txn-ops` setting, 128 operations by
+default. A larger batch enqueues nothing and throws an `EtcdRecipeRuntimeException` that says
+so. Split it, giving up all-or-nothing across the parts, or raise the limit on the server.
+
 ### Scoped usage
 
 ```kotlin
@@ -239,11 +243,12 @@ is. So when a consumer dies, its markers evaporate with its lease while the payl
 survive, and any consumer's sweep moves the orphans back to the queue — under the
 same key, so they return to their original FIFO position rather than the back.
 
-A claim whose transaction response was lost is not stranded either. The consumer
-re-reads the claim marker, and if the claim committed and is this attempt's, `receive`
-returns the item. If that re-read fails too, the consumer remembers the attempt, and its
-sweeper later gives the item back to the queue if the claim committed, with that delivery
-undone.
+A claim whose transaction got no answer is not stranded either. The consumer re-reads the
+claim marker, and if the claim committed and is this attempt's, `receive` returns the item.
+If there is no marker yet, or that re-read fails too, the claim may still commit later, so
+`receive` throws and the consumer remembers the attempt. Its sweeper gives the item back to
+the queue if the claim turns out to have committed, with that delivery undone, and forgets the
+attempt once it no longer can.
 
 `receive()` blocks, `receive(timeout)` bounds the wait, `tryReceive()` does not wait
 at all. Each returns a `WorkItem`:
@@ -422,6 +427,13 @@ through an `EtcdCodec<T>`, so callers hand over `T` instead of `ByteSequence`:
     are not on the typed instance; they are on the queue it wraps, reachable through
     the `untyped` property. `close()` delegates, so `use { }` still does the right
     thing.
+
+### An item that doesn't decode
+
+A take removes the item before the codec sees it. When the codec can't decode it, the take
+throws an `UndecodableItemException` with the item's `key` and raw `value`, and the codec's
+failure as its `cause`. The item is out of the queue, so it doesn't block the ones behind it,
+and the exception holds the only copy: log it or store it somewhere.
 
 Codecs, including `jsonCodec<T>()`, are covered in [Typed values](../typed-values.md).
 

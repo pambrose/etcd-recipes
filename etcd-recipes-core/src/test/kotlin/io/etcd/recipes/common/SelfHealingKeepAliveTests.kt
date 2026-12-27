@@ -24,8 +24,9 @@ import io.etcd.jetcd.common.exception.ErrorCode
 import io.etcd.jetcd.common.exception.EtcdExceptionFactory
 import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
-import io.etcd.jetcd.lease.LeaseTimeToLiveResponse
 import io.etcd.jetcd.support.CloseableClient
+import io.grpc.Status
+import io.grpc.StatusRuntimeException
 import io.grpc.stub.StreamObserver
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.core.spec.style.StringSpec
@@ -292,8 +293,8 @@ class SelfHealingKeepAliveTests : StringSpec() {
     // own key, and the old lease lapsed unrenewed; the lease must simply be renewed again.
     "a lease jetcd gave up on but etcd still holds is renewed again, not re-granted" {
       val mocks = HealMocks()
-      every { mocks.lease.timeToLive(100L, any()) } returns
-        CompletableFuture.completedFuture(mockk<LeaseTimeToLiveResponse> { every { ttl } returns 5L })
+      every { mocks.lease.keepAliveOnce(100L) } returns
+        CompletableFuture.completedFuture(mockk<LeaseKeepAliveResponse> { every { ttl } returns 5L })
       val events = CopyOnWriteArrayList<LeaseEvent>()
       val establishCalls = AtomicInt(0)
       mocks.client.selfHealingKeepAlive(2.seconds, quickHeals(), { events += it }) {
@@ -309,6 +310,24 @@ class SelfHealingKeepAliveTests : StringSpec() {
         healer.isHealthy shouldBe true
         establishCalls.load() shouldBe 1
         mocks.registrations.size shouldBe 2
+        verify(exactly = 0) { mocks.lease.grant(any(), any(), any()) }
+      }
+    }
+
+    // Without an answer the lease may still be alive, and a re-grant's establish hook would
+    // then lose to the recipe's own live key, which ends healing for good.
+    "a heal that can't learn whether the lease is alive asks again instead of re-granting" {
+      val mocks = HealMocks()
+      val unanswered = CompletableFuture.failedFuture<LeaseKeepAliveResponse>(
+        StatusRuntimeException(Status.UNAVAILABLE.withDescription("no leader")),
+      )
+      val alive = CompletableFuture.completedFuture(mockk<LeaseKeepAliveResponse> { every { ttl } returns 2L })
+      every { mocks.lease.keepAliveOnce(100L) } returnsMany listOf(unanswered, unanswered, alive)
+      val events = CopyOnWriteArrayList<LeaseEvent>()
+      mocks.client.selfHealingKeepAlive(2.seconds, quickHeals(), { events += it }) { true }.use { healer ->
+        mocks.observers.first().onCompleted()
+        pollUntil(10.seconds) { events.any { it is LeaseEvent.Restored } } shouldBe true
+        healer.currentLeaseId shouldBe 100L
         verify(exactly = 0) { mocks.lease.grant(any(), any(), any()) }
       }
     }

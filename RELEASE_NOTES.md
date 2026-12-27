@@ -2,16 +2,25 @@
 
 ## 0.13.1 — 2026-12-26
 
-A maintenance release. It fixes a hang in leader election, moves the dependencies forward,
-and guards the public API in the build. The API itself is unchanged: the new check compares
-every published module with its 0.13.0 API and finds no difference. Upgrading is a version
-bump, as long as Kotlin callers are on Kotlin 2.4 or newer.
+A maintenance release. It fixes a hang in leader election and 25 issues from a code review,
+moves the dependencies forward, and guards the public API in the build. The API gains one
+exception type and is otherwise unchanged from 0.13.0. Upgrading is a version bump, as long as
+Kotlin callers are on Kotlin 2.4 or newer, with a few behavior changes to read about first.
 
 ### Highlights
 
 **A leader election hang, fixed.** After losing its lease, a leader could occasionally hang
 forever in `LeaderSelector.close()`, and a `LeaderLatch` on that node stopped running for
 leader. If you use either on 0.13.0, upgrade.
+
+**Failures that no longer strand anything.** A work-queue claim that commits late, a waiter
+whose re-read fails during recovery, a latch whose next term can't start, and a lock attempt
+whose lease dies in flight each used to leave an item, a thread, or a node stuck. All of them
+now recover or report the failure.
+
+**Locks keep better books.** A lost hold is remembered until its own `unlock()`, however many
+holds the thread takes in between, and a semaphore release never gives up someone else's live
+permit while a lost one is outstanding.
 
 **Dependencies.** The core is built with Kotlin 2.5.0 and brings jetcd 0.8.8 and
 kotlinx-serialization 1.13.0, with every Netty module aligned on 4.2.16. The satellites
@@ -32,7 +41,16 @@ keychain instead of `~/.gradle/gradle.properties`.
 Kotlin callers need Kotlin 2.4 or newer (from 2.3), because the library is now built with
 Kotlin 2.5.
 
-No code changes are needed. The Spring Boot starter is now built against Spring Boot 4.2
+No code changes are needed to compile. A few behaviors changed; the
+[CHANGELOG](CHANGELOG.md) lists them all under "Behavior changes to know about". The ones
+most likely to matter:
+
+- `ServiceProvider.getInstance()` skips instances with `enabled = false`.
+- A typed queue throws `UndecodableItemException`, with the raw item, instead of the codec's
+  exception.
+- Release a semaphore permit once for every successful acquire, even when it was lost.
+
+The Spring Boot starter is now built against Spring Boot 4.2
 (from 4.1) and the Micrometer module against Micrometer 1.18 (from 1.17); each brings that
 version to your classpath unless your build manages another.
 

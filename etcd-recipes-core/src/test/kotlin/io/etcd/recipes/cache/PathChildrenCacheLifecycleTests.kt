@@ -46,6 +46,8 @@ import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.seconds
@@ -60,7 +62,9 @@ import kotlin.time.Duration.Companion.seconds
  * - an INITIALIZED listener may call `rebuild()` or `close()` without deadlocking;
  * - `rebuild()` never resurrects a key deleted while its snapshot was in flight;
  * - a typed listener that throws, or a child that can't be decoded, doesn't keep an
- *   event from the other typed listeners.
+ *   event from the other typed listeners;
+ * - an unprimed start watches from the moment it was called, so no later child is missed;
+ * - `close()` returns when the start was rejected by its executor, and when there was none.
  */
 class PathChildrenCacheLifecycleTests : StringSpec() {
   private val base = "/cache/${javaClass.simpleName}"
@@ -231,6 +235,65 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
           cache.untyped.exceptions.shouldNotBeEmpty()
         }
         client.deleteChildren(path)
+      }
+    }
+
+    "an unprimed start misses no child created while its watch is being set up" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/unprimed-gap"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        PathChildrenCache(client, path).use { cache ->
+          client.beforeWatch.store { etcd.putValue("$path/early", "v") }
+          cache.start()
+          withClue("the child created before the watch went live never reached the cache") {
+            pollUntil(10.seconds) { cache.getCurrentData("early") != null } shouldBe true
+          }
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a typed listener hears of a removal even when the last value can't be decoded" {
+      connectToEtcd(urls) { client ->
+        val path = "$base/typed-removal"
+        client.deleteChildren(path)
+        TypedPathChildrenCache(client, path, IntCodec).use { cache ->
+          val seen = CopyOnWriteArrayList<TypedPathChildrenCacheEvent<Int>>()
+          cache.addListener { event -> seen += event }
+          cache.start()
+          client.putValue("$path/a", "1")
+          client.putValue("$path/a", "not-a-number") // skipped: its own value can't be decoded
+          client.deleteKey("$path/a")
+          withClue("the listener still believes the child exists") {
+            pollUntil(10.seconds) { seen.any { it.type == CHILD_REMOVED } } shouldBe true
+          }
+          val removal = seen.single { it.type == CHILD_REMOVED }
+          removal.childName shouldBe "a"
+          removal.data.shouldBeNull()
+        }
+        client.deleteChildren(path)
+      }
+    }
+
+    "close() returns after the start task was rejected" {
+      connectToEtcd(urls) { client ->
+        val pool = Executors.newSingleThreadExecutor().apply { shutdown() }
+        val cache = PathChildrenCache(client, "$base/rejected-start", pool)
+        shouldThrow<RejectedExecutionException> { cache.start(true) }
+        val closed = CountDownLatch(1)
+        thread(isDaemon = true) {
+          runCatching { cache.close() }
+          closed.countDown()
+        }
+        withClue("close() hung after a rejected start") { closed.await(10, TimeUnit.SECONDS) shouldBe true }
+      }
+    }
+
+    "closing a cache that never started does nothing" {
+      connectToEtcd(urls) { client ->
+        PathChildrenCache(client, "$base/unstarted").close()
+        NodeCache(client, "$base/unstarted-node", IntCodec).close()
       }
     }
   }

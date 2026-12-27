@@ -55,7 +55,7 @@ import kotlin.time.Duration.Companion.seconds
  * - a claim whose commit response was lost is reconciled into the claimed item, and never
  *   into another thread's claim on a shared instance;
  * - a claim that can't be reconciled (the re-read fails too) is released by the sweeper, so
- *   its item isn't held until the consumer restarts;
+ *   its item isn't held until the consumer restarts, however late the claim commits;
  * - enqueues, takes, receives, and acks reach the queue metrics.
  */
 class QueueCostAndAmbiguityTests : StringSpec() {
@@ -197,6 +197,32 @@ class QueueCostAndAmbiguityTests : StringSpec() {
           runCatching { stranded.tryReceive() }.isFailure shouldBe true
           DistributedWorkQueue(etcd, path).use { other ->
             withClue("the stranded claim held the item under a live lease") {
+              val item = other.receive(10.seconds).shouldNotBeNull()
+              item.value.asString shouldBe "job"
+              item.attempt shouldBe 1 // the stranded delivery was given back
+              item.ack() shouldBe true
+            }
+          }
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a claim that commits after its re-read is released by the sweeper" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/late-commit"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        val config = WorkQueueConfig(visibilityTimeoutSecs = 60, sweepInterval = 500.milliseconds)
+        DistributedWorkQueue(client, path, config).use { stranded ->
+          stranded.enqueue("job")
+          // The claim times out while still on its way to etcd: the re-read finds no marker
+          client.deferNextTxn.store(true)
+          runCatching { stranded.tryReceive() }.isFailure shouldBe true
+          Thread.sleep(2_000) // several sweeps find no marker either
+          withClue("the late claim didn't commit, so this tests nothing") { client.commitDeferredTxn() shouldBe true }
+          DistributedWorkQueue(etcd, path).use { other ->
+            withClue("the late claim held the item under a live lease") {
               val item = other.receive(10.seconds).shouldNotBeNull()
               item.value.asString shouldBe "job"
               item.attempt shouldBe 1 // the stranded delivery was given back

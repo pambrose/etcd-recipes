@@ -31,10 +31,12 @@ import io.etcd.recipes.common.SelfHealingKeepAlive
 import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.WatchRecoveryListener
 import io.etcd.recipes.common.deleteKey
-import io.etcd.recipes.common.doesExist
 import io.etcd.recipes.common.doesNotExist
+import io.etcd.recipes.common.getOption
+import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.isKeyPresent
 import io.etcd.recipes.common.putOption
+import io.etcd.recipes.common.recheckUntilAnswered
 import io.etcd.recipes.common.selfHealingKeepAlive
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
@@ -197,8 +199,8 @@ constructor(
       // anchors the watch at observedRevision + 1 so a DELETE landing in the
       // watch-establishment window (between this probe and the watch going live)
       // is still delivered; the pre-live recheck below is then only a fast path.
-      val startProbe = client.transaction(resilience.rpc) { If(barrierPath.doesExist) }
-      val barrierPresentAtStart = startProbe.isSucceeded
+      val startProbe = client.getResponse(barrierPath, getOption { withCountOnly(true) }, resilience.rpc)
+      val barrierPresentAtStart = startProbe.count > 0L
       val observedRevision = startProbe.header.revision
       val waitLatch = CountDownLatch(1)
       val watchOption =
@@ -236,11 +238,16 @@ constructor(
               }
             },
           ) {
-            // Check one more time in case watch missed the delete just after last check
-            if (!waitOnMissingBarriers && !barrierKeyPresent)
-              waitLatch.countDown()
+            val released =
+              try {
+                // Check one more time in case watch missed the delete just after last check
+                if (!waitOnMissingBarriers && !barrierKeyPresent)
+                  waitLatch.countDown()
 
-            val released = waitLatch.await(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+                waitLatch.await(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+              } finally {
+                waitLatch.countDown() // ends a recovery's re-probe, so the watch can close
+              }
             watchFailure.load()?.let { cause ->
               throw EtcdRecipeRuntimeException("Barrier watch on $barrierPath failed while waiting", cause)
             }
@@ -256,8 +263,8 @@ constructor(
 
   // The DELETE can be lost while the watch stream is fatally dead (compaction
   // resync, or a death before any event was ever observed). After each recovery,
-  // re-probe the barrier and release the waiter if it is gone. An abandoned
-  // recovery unparks the waiter with the failure recorded so the caller errors
+  // re-probe the barrier (until etcd answers) and release the waiter if it is gone. An
+  // abandoned recovery, or re-probe, unparks the waiter with the failure recorded so the caller errors
   // out instead of parking until timeout.
   private fun waiterRecoveryListener(
     barrierPresentAtStart: Boolean,
@@ -269,8 +276,18 @@ constructor(
         reportRecoveryEvent(event)
         when (event) {
           is WatchRecoveryEvent.Resubscribed, is WatchRecoveryEvent.Resynced -> {
-            if (!barrierKeyPresent && (barrierPresentAtStart || !waitOnMissingBarriers))
-              waitLatch.countDown()
+            recheckUntilAnswered(
+              resilience.watch.retryPolicy,
+              waitEnded = { pause -> waitLatch.await(pause.inWholeMilliseconds, TimeUnit.MILLISECONDS) },
+              onFailure = { e -> recordException(e) },
+              onAbandoned = { e ->
+                watchFailure.store(e)
+                waitLatch.countDown()
+              },
+            ) {
+              if (!barrierKeyPresent && (barrierPresentAtStart || !waitOnMissingBarriers))
+                waitLatch.countDown()
+            }
           }
 
           is WatchRecoveryEvent.Failed -> {

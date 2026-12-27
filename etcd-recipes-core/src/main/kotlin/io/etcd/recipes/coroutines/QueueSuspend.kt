@@ -23,6 +23,7 @@ import io.etcd.recipes.queue.DistributedPriorityQueue
 import io.etcd.recipes.queue.DistributedQueue
 import io.etcd.recipes.queue.TypedDistributedPriorityQueue
 import io.etcd.recipes.queue.TypedDistributedQueue
+import io.etcd.recipes.queue.decodeTaken
 import kotlinx.coroutines.Dispatchers
 import kotlin.time.Duration
 import kotlin.time.TimeSource
@@ -30,28 +31,36 @@ import kotlin.time.TimeSource
 /**
  * Suspending twin of [AbstractQueue.dequeue]: waits until an item is available.
  * Cancellation interrupts the wait and consumes nothing. A cancellation that lands just
- * as the take succeeded puts the item back under its original key. A
- * [io.etcd.recipes.queue.DistributedPriorityQueue] item keeps its place; a
+ * as the take succeeded puts the item back. A
+ * [io.etcd.recipes.queue.DistributedPriorityQueue] item keeps its place, unless a new item
+ * took its key meanwhile: then it goes to the end of its priority. A
  * [io.etcd.recipes.queue.DistributedQueue] orders by commit revision, so the item
  * rejoins at the tail. If etcd is unreachable at that moment, the item is lost and the
  * failure recorded. For at-least-once delivery, use
  * [io.etcd.recipes.queue.DistributedWorkQueue].
  * Compose with `withTimeout { }` or use the bounded overload.
  */
-suspend fun AbstractQueue.receive(): ByteSequence = takeRestoringOnCancel { takeEntry(null) }!!
+suspend fun AbstractQueue.receive(): ByteSequence = receiveEntry().value
 
 /** Suspending twin of [AbstractQueue.poll]: an item, or null once [timeout] elapses. See [receive]. */
-suspend fun AbstractQueue.receive(timeout: Duration): ByteSequence? {
+suspend fun AbstractQueue.receive(timeout: Duration): ByteSequence? = receiveEntry(timeout)?.value
+
+/** Suspending twin of [AbstractQueue.tryDequeue] (non-blocking claim; RPCs still run off-thread). See [receive]. */
+suspend fun AbstractQueue.awaitTryDequeue(): ByteSequence? = awaitTryDequeueEntry()?.value
+
+// The entries behind the takes above, for the typed queues to decode
+private suspend fun AbstractQueue.receiveEntry(): KeyValue = takeRestoringOnCancel { takeEntry(null) }!!
+
+private suspend fun AbstractQueue.receiveEntry(timeout: Duration): KeyValue? {
   require(timeout > Duration.ZERO) { "Timeout must be positive: $timeout" }
   val deadline = TimeSource.Monotonic.markNow() + timeout
   return takeRestoringOnCancel { takeEntry(deadline) }
 }
 
-/** Suspending twin of [AbstractQueue.tryDequeue] (non-blocking claim; RPCs still run off-thread). See [receive]. */
-suspend fun AbstractQueue.awaitTryDequeue(): ByteSequence? = takeRestoringOnCancel { tryDequeueEntry() }
+private suspend fun AbstractQueue.awaitTryDequeueEntry(): KeyValue? = takeRestoringOnCancel { tryDequeueEntry() }
 
-private suspend fun AbstractQueue.takeRestoringOnCancel(take: AbstractQueue.() -> KeyValue?): ByteSequence? =
-  interruptibleAcquire(Dispatchers.IO, { take() }, { entry -> entry?.let { restoreTaken(it) } })?.value
+private suspend fun AbstractQueue.takeRestoringOnCancel(take: AbstractQueue.() -> KeyValue?): KeyValue? =
+  interruptibleAcquire(Dispatchers.IO, { take() }, { entry -> entry?.let { restoreTaken(it) } })
 
 /** Suspending twin of [DistributedQueue.enqueue]. */
 suspend fun DistributedQueue.awaitEnqueue(value: ByteSequence): Unit = etcdInterruptible { enqueue(value) }
@@ -65,7 +74,7 @@ suspend fun DistributedQueue.awaitEnqueue(value: Int): Unit = etcdInterruptible 
 /** Suspending twin of [DistributedQueue.enqueue] for Long values. */
 suspend fun DistributedQueue.awaitEnqueue(value: Long): Unit = etcdInterruptible { enqueue(value) }
 
-/** Suspending twin of [DistributedQueue.enqueueAll] (one all-or-nothing transaction). */
+/** Suspending twin of [DistributedQueue.enqueueAll] (one all-or-nothing transaction, of limited size). */
 suspend fun DistributedQueue.awaitEnqueueAll(values: Collection<ByteSequence>): Unit =
   etcdInterruptible { enqueueAll(values) }
 
@@ -118,13 +127,14 @@ suspend fun DistributedPriorityQueue.awaitEnqueue(
 ): Unit = etcdInterruptible { enqueue(value, priority) }
 
 /** Suspending twin of [TypedDistributedQueue.dequeue]; see the untyped [receive] for cancellation. */
-suspend fun <T> TypedDistributedQueue<T>.receive(): T = codec.decode(untyped.receive())
+suspend fun <T> TypedDistributedQueue<T>.receive(): T = codec.decodeTaken(untyped.receiveEntry())
 
 /** Suspending twin of [TypedDistributedQueue.poll]: an item, or null once [timeout] elapses. */
-suspend fun <T> TypedDistributedQueue<T>.receive(timeout: Duration): T? = untyped.receive(timeout)?.let(codec::decode)
+suspend fun <T> TypedDistributedQueue<T>.receive(timeout: Duration): T? =
+  untyped.receiveEntry(timeout)?.let(codec::decodeTaken)
 
 /** Suspending twin of [TypedDistributedQueue.tryDequeue]. */
-suspend fun <T> TypedDistributedQueue<T>.awaitTryDequeue(): T? = untyped.awaitTryDequeue()?.let(codec::decode)
+suspend fun <T> TypedDistributedQueue<T>.awaitTryDequeue(): T? = untyped.awaitTryDequeueEntry()?.let(codec::decodeTaken)
 
 /** Suspending twin of [TypedDistributedQueue.enqueue]. */
 suspend fun <T> TypedDistributedQueue<T>.awaitEnqueue(value: T): Unit = untyped.awaitEnqueue(codec.encode(value))
@@ -134,14 +144,15 @@ suspend fun <T> TypedDistributedQueue<T>.awaitEnqueueAll(values: Collection<T>):
   untyped.awaitEnqueueAll(values.map(codec::encode))
 
 /** Suspending twin of [TypedDistributedPriorityQueue.dequeue]; see the untyped [receive] for cancellation. */
-suspend fun <T> TypedDistributedPriorityQueue<T>.receive(): T = codec.decode(untyped.receive())
+suspend fun <T> TypedDistributedPriorityQueue<T>.receive(): T = codec.decodeTaken(untyped.receiveEntry())
 
 /** Suspending twin of [TypedDistributedPriorityQueue.poll]: an item, or null once [timeout] elapses. */
 suspend fun <T> TypedDistributedPriorityQueue<T>.receive(timeout: Duration): T? =
-  untyped.receive(timeout)?.let(codec::decode)
+  untyped.receiveEntry(timeout)?.let(codec::decodeTaken)
 
 /** Suspending twin of [TypedDistributedPriorityQueue.tryDequeue]. */
-suspend fun <T> TypedDistributedPriorityQueue<T>.awaitTryDequeue(): T? = untyped.awaitTryDequeue()?.let(codec::decode)
+suspend fun <T> TypedDistributedPriorityQueue<T>.awaitTryDequeue(): T? =
+  untyped.awaitTryDequeueEntry()?.let(codec::decodeTaken)
 
 /** Suspending twin of [TypedDistributedPriorityQueue.enqueue]. */
 suspend fun <T> TypedDistributedPriorityQueue<T>.awaitEnqueue(

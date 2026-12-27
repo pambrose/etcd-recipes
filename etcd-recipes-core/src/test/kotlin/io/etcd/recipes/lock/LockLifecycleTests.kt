@@ -53,7 +53,8 @@ import kotlin.time.Duration.Companion.seconds
  *   another thread's live permit;
  * - `lock`/`acquire` declare `InterruptedException` for Java;
  * - a `tryLock`/`tryAcquire` deadline bounds its RPCs too;
- * - a release survives one failed revoke;
+ * - a release survives one failed revoke, even after a `tryAcquire` deadline has passed;
+ * - `close()` that lands just as `lock()` queues in etcd still aborts it;
  * - a read-write lock never admits an acquisition whose own entry has already expired.
  */
 class LockLifecycleTests : StringSpec() {
@@ -248,6 +249,66 @@ class LockLifecycleTests : StringSpec() {
           }
         }
         etcd.deleteChildren(path)
+      }
+    }
+
+    "a release after a timed acquisition has the full retry budget, not the acquisition's" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/release-budget"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        val semaphore = DistributedSemaphore(client, "$path/semaphore", 1, leaseTtlSecs = 30)
+        val rwLock = DistributedReadWriteLock(client, "$path/rw", leaseTtlSecs = 30)
+        semaphore.tryAcquire(1.seconds) shouldBe true
+        rwLock.writeLock.tryLock(1.seconds) shouldBe true
+        Thread.sleep(1_200) // the work outlasts the acquisition's deadline
+        client.failLeaseRevokes.store(1)
+        semaphore.release() shouldBe true
+        withClue("one failed revoke left the permit for its 30 s TTL") {
+          leasedUnder(etcd, "$path/semaphore/holders").shouldBeEmpty()
+        }
+        client.failLeaseRevokes.store(1)
+        rwLock.writeLock.unlock() shouldBe true
+        withClue("one failed revoke left the write lock for its 30 s TTL") {
+          leasedUnder(etcd, "$path/rw").shouldBeEmpty()
+        }
+        semaphore.close()
+        rwLock.close()
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "close() that lands as lock() queues in etcd aborts it" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/close-while-queueing"
+        etcd.deleteChildren(path)
+        DistributedMutex(etcd, path).use { holder ->
+          holder.lock()
+          val client = HookedClient(etcd)
+          val mutex = DistributedMutex(client, path)
+          client.afterLock.store { thread { mutex.close() }.join() }
+          var outcome: Result<Unit>? = null
+          withClue("lock() stayed parked on a closed mutex") {
+            finishesWithin(10) { outcome = runCatching { mutex.lock() } } shouldBe true
+          }
+          (outcome!!.exceptionOrNull() is EtcdRecipeRuntimeException) shouldBe true
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a first tryAcquire returns by its deadline when etcd is unreachable" {
+      connectToEtcd(urls) { etcd ->
+        val client = HookedClient(etcd)
+        DistributedSemaphore(client, "$base/first-use", 1).use { semaphore ->
+          client.hangKv.store(true)
+          var acquired: Result<Boolean>? = null
+          withClue("tryAcquire(300 ms) outlived its deadline checking the permit count") {
+            finishesWithin(8) { acquired = runCatching { semaphore.tryAcquire(300.milliseconds) } } shouldBe true
+          }
+          withClue("tryAcquire threw ${acquired!!.exceptionOrNull()}") { acquired.getOrNull() shouldBe false }
+          client.hangKv.store(false)
+        }
       }
     }
 

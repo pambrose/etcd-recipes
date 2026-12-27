@@ -14,39 +14,69 @@
  * limitations under the License.
  */
 
-package io.etcd.recipes.lock
+package io.etcd.recipes.common
 
-import io.etcd.recipes.common.ResilienceConfig
-import io.etcd.recipes.common.RpcResilience
 import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
-// The shortest attempt a bounded acquisition makes, even once its deadline has passed
+// The shortest attempt a bounded call makes, even once its deadline has passed
 private val MIN_ATTEMPT = 1.milliseconds
 private val TIMEOUT_SLACK = 1.milliseconds
 
 /**
- * This RPC budget for an acquisition bounded by [deadline] (`tryLock`, `tryAcquire`): no
- * attempt outlives the deadline, and no retry starts after it. Unchanged when [deadline] is
- * null (an unbounded acquisition).
+ * This RPC budget for a call bounded by [deadline] (`tryLock`, `tryAcquire`, a queue's `poll`):
+ * no attempt outlives the deadline, except that each gets at least [minAttempt], and no retry
+ * starts after it. Unchanged when [deadline] is null (an unbounded call).
+ *
+ * Not for a write whose outcome matters once it is sent, such as a queue's take: cut short, it
+ * may still commit with nobody left to receive the item.
  */
-internal fun RpcResilience.within(deadline: ComparableTimeMark?): RpcResilience {
+internal fun RpcResilience.within(
+  deadline: ComparableTimeMark?,
+  minAttempt: Duration = MIN_ATTEMPT,
+): RpcResilience {
   if (deadline == null) return this
   val base = retryPolicy
   // The RPC engine waits in whole milliseconds; the slack keeps an attempt that times out from
   // ending a hair before the deadline it was sized to.
-  val remaining = (-deadline.elapsedNow() + TIMEOUT_SLACK).coerceAtLeast(MIN_ATTEMPT)
-  return RpcResilience(
+  val remaining = (-deadline.elapsedNow() + TIMEOUT_SLACK).coerceAtLeast(minAttempt)
+  return withBudget(
     { attempt, elapsed -> base.nextDelay(attempt, elapsed)?.takeIf { it < -deadline.elapsedNow() } },
     operationTimeout = minOf(operationTimeout, remaining),
-    metrics = metrics,
   )
 }
 
 /** This config with its RPC budget bounded by [deadline]; see [RpcResilience.within]. */
 internal fun ResilienceConfig.within(deadline: ComparableTimeMark?): ResilienceConfig =
   if (deadline == null) this else copy(rpc = rpc.within(deadline))
+
+// The least time each read gets in a call whose timeout is very short, or whose deadline passes
+// while it still has a read to make: enough for a healthy etcd to answer
+internal val MIN_READ = 500.milliseconds
+
+/** Ends a call bounded by a deadline: one of its reads failed for lack of time. */
+internal class DeadlinePassedException(
+  cause: Throwable,
+) : EtcdRecipeRuntimeException("The deadline passed during a read", cause)
+
+/**
+ * [read] on behalf of a call bounded by [deadline], which gets what is left of its time (at
+ * least [MIN_READ]) instead of the whole budget of [rpc]. Throws [DeadlinePassedException] when
+ * it goes unanswered past the deadline: time ran out, which isn't a failure of the call. For
+ * reads only; see [RpcResilience.within].
+ */
+internal inline fun <T> readWithin(
+  rpc: RpcResilience,
+  deadline: ComparableTimeMark?,
+  read: (RpcResilience) -> T,
+): T =
+  try {
+    read(rpc.within(deadline, MIN_READ))
+  } catch (e: EtcdRecipeRuntimeException) {
+    if (deadline.hasPassed() && e.isRetriableRpcFailure()) throw DeadlinePassedException(e)
+    throw e
+  }
 
 /** Sleeps [pause], but not past [deadline]. */
 internal fun pauseWithin(

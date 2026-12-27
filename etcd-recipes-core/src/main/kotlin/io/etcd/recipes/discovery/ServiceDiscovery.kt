@@ -48,6 +48,10 @@ fun <T> withServiceDiscovery(
  * (queries, caches, providers) of service discovery. New code that only
  * needs one side can depend on [ServiceRegistry], [ServiceCache], or
  * [ServiceProvider] directly without pulling in the rest.
+ *
+ * The registrations' health is this façade's own: a lease that expires or can't be healed shows
+ * in its [connectionState], [isHealthy], and [exceptions], and reaches its listeners. A cache or
+ * provider it hands out reports its health itself.
  */
 class ServiceDiscovery
 @JvmOverloads
@@ -68,6 +72,8 @@ constructor(
 
   init {
     require(servicePath.isNotEmpty()) { "Service base path cannot be empty" }
+    // Callers have no other way to see the registry
+    forwardHealthOf(registry)
   }
 
   @Throws(EtcdRecipeException::class)
@@ -147,6 +153,7 @@ constructor(
     }
   }
 
+  /** The instance [id] of service [name]. Throws [EtcdRecipeException] when it is absent or doesn't decode. */
   @Synchronized
   @Throws(EtcdRecipeException::class)
   fun queryForInstance(
@@ -157,7 +164,12 @@ constructor(
     val path = namesPath.appendToPath("$name/$id")
     val json = client.getValue(path, resilience.rpc)?.asString
       ?: throw EtcdRecipeException("ServiceInstance $path not present")
-    return ServiceInstance.toObject(json)
+    return try {
+      ServiceInstance.toObject(json)
+    } catch (e: IllegalArgumentException) {
+      // A SerializationException, or a failed init check
+      throw EtcdRecipeException("ServiceInstance $path is malformed", e)
+    }
   }
 
   @Synchronized

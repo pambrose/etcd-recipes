@@ -16,6 +16,7 @@
 
 package io.etcd.recipes.queue
 
+import com.pambrose.common.time.timeUnitToDuration
 import io.etcd.jetcd.Client
 import io.etcd.recipes.common.EtcdCodec
 import io.etcd.recipes.common.ResilienceConfig
@@ -39,6 +40,9 @@ fun <T, R> withTypedDistributedPriorityQueue(
  * A typed priority queue: a [DistributedPriorityQueue] with values marshalled through [codec], so
  * callers enqueue and dequeue [T] instead of raw `ByteSequence`. The full connector API stays
  * reachable through [untyped].
+ *
+ * A take that gets an item [codec] can't decode throws an [UndecodableItemException] carrying
+ * its raw value. The item is then out of the queue, so it doesn't block the ones behind it.
  */
 class TypedDistributedPriorityQueue<T>(
   val untyped: DistributedPriorityQueue,
@@ -64,16 +68,16 @@ class TypedDistributedPriorityQueue<T>(
     priority: UShort,
   ) = untyped.enqueue(codec.encode(value), priority)
 
-  fun dequeue(): T = codec.decode(untyped.dequeue())
+  fun dequeue(): T = codec.decodeTaken(untyped.nextEntry())
 
-  fun tryDequeue(): T? = untyped.tryDequeue()?.let(codec::decode)
+  fun tryDequeue(): T? = untyped.tryDequeueEntry()?.let(codec::decodeTaken)
 
-  fun poll(timeout: Duration): T? = untyped.poll(timeout)?.let(codec::decode)
+  fun poll(timeout: Duration): T? = untyped.nextEntry(timeout)?.let(codec::decodeTaken)
 
   fun poll(
     timeout: Long,
     timeUnit: TimeUnit,
-  ): T? = untyped.poll(timeout, timeUnit)?.let(codec::decode)
+  ): T? = poll(timeUnitToDuration(timeout, timeUnit))
 
   val size: Int get() = untyped.size
 

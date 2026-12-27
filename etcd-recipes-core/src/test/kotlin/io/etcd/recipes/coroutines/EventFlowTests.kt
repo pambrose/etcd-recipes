@@ -24,6 +24,7 @@ import io.etcd.recipes.cache.NodeCacheEvent
 import io.etcd.recipes.cache.PathChildrenCache
 import io.etcd.recipes.cache.PathChildrenCacheEvent
 import io.etcd.recipes.cache.TypedPathChildrenCache
+import io.etcd.recipes.common.HookedClient
 import io.etcd.recipes.common.StringCodec
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
@@ -35,6 +36,7 @@ import io.etcd.recipes.common.urls
 import io.etcd.recipes.discovery.ServiceCache
 import io.etcd.recipes.discovery.ServiceDiscovery
 import io.etcd.recipes.discovery.ServiceInstance
+import io.etcd.recipes.election.ElectionPaths
 import io.etcd.recipes.election.LeaderSelector
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldContainExactly
@@ -45,6 +47,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import java.util.concurrent.CopyOnWriteArrayList
@@ -268,6 +272,26 @@ class EventFlowTests : StringSpec() {
             } shouldBe true
           }
         }
+      }
+    }
+
+    "leadershipAsFlow emits the starting leader before a hand-off during its setup" {
+      connectToEtcd(urls).use { etcd ->
+        val path = "$base/leadership-order"
+        etcd.deleteChildren(path)
+        val leaderKey = ElectionPaths.leaderKey(path)
+        etcd.putValue(leaderKey, ElectionPaths.leaderToken("first"))
+        val client = HookedClient(etcd)
+        // The flow has read "first" as the leader; the hand-off happens before its watch is up,
+        // and the watch delivers it before the flow goes on
+        client.afterGet.store {
+          etcd.deleteKey(leaderKey)
+          etcd.putValue(leaderKey, ElectionPaths.leaderToken("second"))
+        }
+        client.afterWatch.store { Thread.sleep(1_000) }
+        client.leadershipAsFlow(path).take(3).toList() shouldContainExactly
+          [LeadershipEvent.Elected("first"), LeadershipEvent.Vacated, LeadershipEvent.Elected("second")]
+        etcd.deleteChildren(path)
       }
     }
   }

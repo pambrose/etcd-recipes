@@ -179,6 +179,12 @@ constructor(
   private val leadershipLeaseId = AtomicLong(-1L)
   private val leaseLostDuringLeadership = AtomicBoolean(false)
 
+  // Whether a step-down may interrupt the leadership thread: only while takeLeadership runs.
+  // Past that the thread is in the term's cleanup, which an interrupt would disrupt.
+  private val interruptLock = Any()
+  private var interruptible = false // guarded by interruptLock
+  private var interruptedByStepDown = false // likewise
+
   init {
     require(electionPath.isNotEmpty()) { "Election path cannot be empty" }
     require(leaseTtlSecs > 0) { "Lease TTL must be > 0" }
@@ -261,9 +267,9 @@ constructor(
     }
   }
 
-  // Uninterruptibly (the interrupt flag is restored afterwards): a step-down's interrupt can land
-  // as late as this, and cutting the wait short would skip the startThreadComplete that follows
-  // it, which close() waits for without a limit.
+  // Uninterruptibly (the interrupt flag is restored afterwards): an interrupt that reached this
+  // thread during the term's cleanup (from a listener, say) would cut the wait short and skip the
+  // startThreadComplete that follows it, which close() waits for without a limit.
   private fun awaitHelpers(helpers: List<Thread>) {
     helpers.forEach { Uninterruptibles.joinUninterruptibly(it, HELPER_JOIN_MILLIS, TimeUnit.MILLISECONDS) }
   }
@@ -579,6 +585,8 @@ constructor(
     leadershipThreadRef.store(Thread.currentThread())
     leadershipLeaseId.store(lease.id)
     leaseLostDuringLeadership.store(false)
+    // Before the keep-alive starts, so an immediate step-down interrupts takeLeadership too
+    allowInterrupt()
     val registration = client.leaseClient.keepAlive(lease.id, leadershipKeepAliveObserver(lease.id))
     try {
       var takeLeadershipError: Throwable? = null
@@ -587,9 +595,8 @@ constructor(
       } catch (e: Throwable) {
         if (!leaseLostDuringLeadership.load()) takeLeadershipError = e
       }
-      // Clear a step-down interrupt that may have landed after (or instead of)
-      // unblocking takeLeadership, so cleanup below is not disrupted by it.
-      if (leaseLostDuringLeadership.load()) Thread.interrupted()
+      // From here on a step-down can't interrupt the cleanup below
+      disallowInterrupt()
 
       // Leadership is over (relinquished or stepped down): always notify, even when
       // takeLeadership threw, so the listener can release its resources. (Pre-0.12
@@ -612,6 +619,29 @@ constructor(
       leadershipThreadRef.store(null)
       electedLeader.store(false)
       markLeadershipComplete()
+    }
+  }
+
+  private fun allowInterrupt() {
+    synchronized(interruptLock) {
+      interruptible = true
+      interruptedByStepDown = false
+    }
+  }
+
+  // Also clears a step-down's interrupt that takeLeadership returned without consuming
+  private fun disallowInterrupt() {
+    synchronized(interruptLock) {
+      interruptible = false
+      if (interruptedByStepDown) Thread.interrupted()
+    }
+  }
+
+  private fun interruptTerm() {
+    synchronized(interruptLock) {
+      if (!interruptible) return
+      interruptedByStepDown = true
+      leadershipThreadRef.load()?.interrupt()
     }
   }
 
@@ -655,9 +685,9 @@ constructor(
     reportLeaseEvent(LeaseEvent.Expired(leadershipLeaseId.load(), cause))
 
     // Release monitor-parked holders first; then interrupt for user code parked
-    // elsewhere (sleep/IO). waitUntilFinished callers wake without an interrupt.
+    // elsewhere (sleep/IO), unless takeLeadership has returned meanwhile.
     leadershipComplete.set(true)
-    if (interruptOnLeaseLoss) leadershipThreadRef.load()?.interrupt()
+    if (interruptOnLeaseLoss) interruptTerm()
   }
 
   companion object {

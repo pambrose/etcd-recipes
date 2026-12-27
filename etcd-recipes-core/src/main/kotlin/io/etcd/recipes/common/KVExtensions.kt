@@ -166,7 +166,7 @@ fun Client.compact(
 fun Client.isKeyPresent(
   keyName: String,
   rpc: RpcResilience = RpcResilience.DEFAULT,
-) = transaction(rpc) { If(keyName.doesExist) }.isSucceeded
+): Boolean = getResponse(keyName, getOption { withCountOnly(true) }, rpc).count > 0L
 
 @JvmOverloads
 fun Client.isKeyNotPresent(

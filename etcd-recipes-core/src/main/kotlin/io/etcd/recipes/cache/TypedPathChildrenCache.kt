@@ -43,7 +43,8 @@ fun <T, R> withTypedPathChildrenCache(
  * [TypedPathChildrenCacheListener]s receive decoded [TypedPathChildrenCacheEvent]s.
  *
  * A malformed payload is recorded on `untyped`'s exception sink (the underlying cache catches the
- * decode failure raised in the re-emit path) and that event is skipped; the read accessors decode
+ * decode failure raised in the re-emit path) and that event is skipped, except a removal, which
+ * is delivered with null data: the child is gone whatever its last value was. The read accessors decode
  * lazily and may throw to the caller (as [NodeCache.current] does). The full connector API stays
  * reachable through [untyped].
  */
@@ -64,7 +65,7 @@ class TypedPathChildrenCache<T>(
 
   // A single adapter on the underlying cache decodes each event and re-emits it to every
   // typed listener, as the untyped cache does. An event whose own value can't be decoded is
-  // skipped; a snapshot child that can't be decoded is left out of INITIALIZED. Failures
+  // skipped, unless it is a removal; a snapshot child that can't be decoded is left out of INITIALIZED. Failures
   // (decode errors and listener throws) are rethrown once every listener has run, the first
   // carrying the rest as suppressed, so the underlying cache records them on
   // untyped.exceptions.
@@ -76,7 +77,15 @@ class TypedPathChildrenCache<T>(
         TypedPathChildrenCacheEvent(
           event.childName,
           event.type,
-          event.data?.let { codec.decode(it) },
+          event.data?.let { data ->
+            try {
+              codec.decode(data)
+            } catch (e: Throwable) {
+              if (event.type != PathChildrenCacheEvent.Type.CHILD_REMOVED) throw e
+              failures += e
+              null
+            }
+          },
         ).apply {
           if (event.type == PathChildrenCacheEvent.Type.INITIALIZED)
             initialDataVal =

@@ -72,6 +72,19 @@ class KVExtensionsTests : StringSpec() {
             }
         }
 
+        "a presence check survives one failed attempt, as other reads do" {
+            connectToEtcd(urls) { etcd ->
+                val key = "$path/presence-retry"
+                etcd.putValue(key, "v")
+                val client = HookedClient(etcd)
+                client.refuseKvCalls.store(1)
+                client.isKeyPresent(key) shouldBe true
+                client.refuseKvCalls.store(1)
+                client.isKeyNotPresent(key) shouldBe false
+                etcd.deleteKey(key)
+            }
+        }
+
         "deleteKey and deleteKeys remove keys" {
             connectToEtcd(urls) { client ->
                 client.deleteChildren(path)

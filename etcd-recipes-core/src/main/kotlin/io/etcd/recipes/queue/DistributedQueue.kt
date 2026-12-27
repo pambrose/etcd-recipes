@@ -23,8 +23,10 @@ import com.pambrose.common.util.randomId
 import io.etcd.jetcd.ByteSequence
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.options.GetOption.SortTarget
+import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.asByteSequence
+import java.util.Locale
 import kotlin.time.TimeSource
 
 fun <T> withDistributedQueue(
@@ -52,7 +54,7 @@ class DistributedQueue
     checkCloseNotCalled()
     val start = TimeSource.Monotonic.markNow()
     client.createUniqueKey(value, resilience.rpc) {
-      keyFormat.format(queuePath, System.currentTimeMillis(), randomId(ITEM_KEY_SUFFIX_LENGTH))
+      keyFormat.format(Locale.ROOT, queuePath, System.currentTimeMillis(), randomId(ITEM_KEY_SUFFIX_LENGTH))
     }
     resilience.metrics.recordQueue("enqueue", queuePath, start.elapsedNow())
   }
@@ -61,6 +63,9 @@ class DistributedQueue
    * Enqueues every value in one transaction (all-or-nothing). Entries share the
    * transaction's revision; their keys embed the argument index so within-batch
    * order follows argument order.
+   *
+   * A batch is limited by etcd's `--max-txn-ops` setting, 128 operations by default: a larger
+   * one enqueues nothing and throws an [EtcdRecipeRuntimeException] that says so.
    */
   fun enqueueAll(values: Collection<ByteSequence>) {
     checkCloseNotCalled()
@@ -68,7 +73,9 @@ class DistributedQueue
     val start = TimeSource.Monotonic.markNow()
     client.createUniqueKeys(values.toList(), resilience.rpc) {
       val millis = System.currentTimeMillis()
-      values.indices.map { index -> batchKeyFormat.format(queuePath, millis, index, randomId(ITEM_KEY_SUFFIX_LENGTH)) }
+      values.indices.map { index ->
+        batchKeyFormat.format(Locale.ROOT, queuePath, millis, index, randomId(ITEM_KEY_SUFFIX_LENGTH))
+      }
     }
     resilience.metrics.recordQueue("enqueue", queuePath, start.elapsedNow())
   }

@@ -22,11 +22,13 @@
 (*      revision, deletes items/<id> and puts claimed/<id>, the leased     *)
 (*      claims/<id>, and attempts/<id> + 1. A lost race or a lapsed lease  *)
 (*      starts over;                                                       *)
-(*   4. if the claim's response is lost (the commit is ambiguous), calls   *)
-(*      reconcileClaim(), which re-reads claims/<id>. The claim is its own *)
-(*      if the marker holds this attempt's value on the lease it claimed   *)
-(*      with. If the re-read fails too, it records the attempt in          *)
-(*      unresolvedClaims, keyed by its marker, and receive() throws.       *)
+(*   4. if the claim gets no answer (it may have committed, or may still   *)
+(*      be on its way), calls reconcileClaim(), which re-reads             *)
+(*      claims/<id>. The claim is its own if the marker holds this         *)
+(*      attempt's value on the lease it claimed with. If there is no       *)
+(*      marker, or the re-read fails too, it records the attempt in        *)
+(*      unresolvedClaims, keyed by its marker. Either way receive()        *)
+(*      throws.                                                            *)
 (* The consumer then holds a WorkItem and later ack()s or requeue()s it.   *)
 (* If a suspending receive was cancelled while it claimed, the caller      *)
 (* never sees the WorkItem, and claimUnclaimingOnCancel() unclaim()s it    *)
@@ -42,7 +44,8 @@
 (* in a transaction guarded on the marker's absence and on claimed/<id>'s  *)
 (* mod revision. Two consumers can sweep at once. Each periodic sweep      *)
 (* then runs releaseUnresolvedClaims(): an unresolved claim whose marker   *)
-(* still holds that attempt's value is given back, as unclaim() does.      *)
+(* still holds that attempt's value is given back, as unclaim() does. One  *)
+(* that can no longer commit is forgotten, and the rest are kept.          *)
 (*                                                                         *)
 (* Each RPC is its own action, so other processes can interleave between   *)
 (* any two of them. The one exception is a sweep's two listings (see       *)
@@ -55,7 +58,7 @@
 (* one of an item's keys against a revision read from, or written by, that *)
 (* item's keys, so only the order of writes to one item matters. rev[i]    *)
 (* counts them, and a token is unique per item. A nonce is named by the    *)
-(* claim it committed (see Nonces).                                        *)
+(* claim attempt that drew it (see Nonces).                                *)
 (*                                                                         *)
 (* Not modeled: delayed items (promoteMatured), enqueueAll, the admin      *)
 (* calls requeueDeadLetter and purgeDeadLetter, and close(). close()       *)
@@ -99,7 +102,7 @@ LeaseIds == Instances \X (0 .. MaxExpiries)
 \* Each write to an item's keys advances its revision. An item has one enqueue and at
 \* most one dead-lettering. Each of its deliveries (at most MaxAttempts, plus one per
 \* unclaim or release) is one claim plus at most one ack, requeue, unclaim, release, or
-\* reclaim. A release needs a failed re-read, which is a lost response. A lapse's deletes
+\* reclaim. A release needs a claim that got no answer, a lost response. A lapse's deletes
 \* aren't counted, because no compare reads a deleted key's revision. So every revision
 \* stays within Revs.
 MaxRev == 2 + 2 * (MaxAttempts + MaxUnclaims + MaxLost)
@@ -107,10 +110,16 @@ Revs == 1 .. MaxRev
 
 \* A claim attempt's nonce. The code draws it at random, so a marker's value equals an
 \* attempt's <clientId>:<nonce> exactly when that attempt wrote the marker. The model
-\* names a nonce by the claim it committed: <<thread, token>>. A token is unique per item,
-\* and every comparison is on one item's key. An attempt whose claim never commits has a
-\* nonce that no marker holds: None.
-Nonces == Consumers \X Revs
+\* names a nonce by its attempt: <<thread, the revision it is guarded on, which lost
+\* response>>. The last is 0 for an attempt that got its answer: one thread has at most one
+\* of those commit per guard, and every comparison is on one item's key. It tells apart a
+\* thread's attempts at the same guard, which follow each other when they get no answer.
+Nonces == Consumers \X Revs \X (0 .. MaxLost)
+
+\* A claim transaction as sent: the item it claims, the mod revision it is guarded on, the
+\* deliveries it read, the lease it claims with, and its nonce
+Attempts ==
+  [item : Items, rev : Revs, delivered : Nat, lease : LeaseIds, nonce : Nonces]
 
 \* A claim marker. Its value is <<client, nonce>>. holder is history, not etcd state: the
 \* consumer whose claim created it.
@@ -121,12 +130,13 @@ Claims ==
 WorkItems == [item : Items, token : Revs, attempt : Nat \ {0}, nonce : Nonces]
 
 \* An entry of unresolvedClaims, which is keyed by the attempt's marker: the item, attempt
-\* number, and nonce of a claim whose transaction got no answer and whose re-read failed
-Unresolved == [item : Items, attempt : Nat \ {0}, nonce : {None} \cup Nonces]
+\* number, guard, and nonce of a claim whose transaction got no answer and whose re-read
+\* found no marker or failed
+Unresolved == [item : Items, attempt : Nat \ {0}, rev : Revs, nonce : Nonces]
 
 \* A consumer's receive in progress: the head it read (item, mod revision), the
-\* deliveries it read, the lease id it claims with, and its attempt's nonce (None until
-\* its claim commits). While it unclaims, rev is the claim's token.
+\* deliveries it read, the lease id it claims with, and, once its claim committed or went
+\* unanswered, its attempt's nonce. While it unclaims, rev is the claim's token.
 Receives ==
   [pc : {"idle", "gotHead", "exhausted", "claiming", "reconciling", "unclaiming"},
    item : {0} \cup Items, rev : {0} \cup Revs, delivered : Nat, lease : LeaseIds,
@@ -160,6 +170,7 @@ VARIABLES
   \* faults
   lost,        \* the responses lost so far
   unclaims,    \* the cancelled receives so far
+  inflight,    \* the claim transactions that got no answer and may still commit
   \* the producer, and history
   enqueued,    \* how many items were enqueued
   acks,        \* each successful ack: <<item, whether it was under the acker's claim>>
@@ -167,7 +178,7 @@ VARIABLES
 
 etcd == <<rev, items, claimed, claims, attempts, dlq, leases>>
 keepAlive == <<leaseGen, expiries>>
-faults == <<lost, unclaims>>
+faults == <<lost, unclaims, inflight>>
 instance == <<keepAlive, unresolved>>
 vars == <<etcd, instance, rcv, held, sw, faults, enqueued, acks, deliveries>>
 
@@ -209,6 +220,7 @@ TypeOK ==
   /\ sw \in [Consumers -> Sweeps]
   /\ lost \in 0 .. MaxLost
   /\ unclaims \in 0 .. MaxUnclaims
+  /\ inflight \subseteq Attempts
   /\ enqueued \in 0 .. NumItems
   /\ acks \subseteq Items \X BOOLEAN
   /\ deliveries \in [Items -> Nat]
@@ -229,6 +241,7 @@ Init ==
   /\ sw = [c \in Consumers |-> IdleSweep]
   /\ lost = 0
   /\ unclaims = 0
+  /\ inflight = {}
   /\ enqueued = 0
   /\ acks = {}
   /\ deliveries = [i \in Items |-> 0]
@@ -275,6 +288,11 @@ ReadAttempts(c) ==
                                    !.lease = <<Inst(c), leaseGen[Inst(c)]>>]]
      /\ UNCHANGED <<etcd, instance, held, sw, faults, enqueued, acks, deliveries>>
 
+\* Item i leaves items/, and so the revision that every claim transaction in flight for it
+\* is guarded on. None of them can commit any more, which is the same as not existing;
+\* dropping them, as Lapse does with its lease's, keeps the model small.
+DropInflight(i) == inflight' = {a \in inflight : a.item # i}
+
 \* 2a. deadLetterExhausted(): If(items/<id> mod = the head's) Then(delete items/<id>,
 \*     put dlq/<id>). Whether or not it wins, claimHead() starts over.
 DeadLetter(c) ==
@@ -284,30 +302,35 @@ DeadLetter(c) ==
           THEN /\ items' = [items EXCEPT ![r.item] = 0]
                /\ dlq' = dlq \cup {r.item}
                /\ Bump(r.item)
-          ELSE UNCHANGED <<items, dlq, rev>>
+               /\ DropInflight(r.item)
+          ELSE UNCHANGED <<items, dlq, rev, inflight>>
      /\ rcv' = [rcv EXCEPT ![c] = IdleReceive(c)]
-     /\ UNCHANGED <<claimed, claims, attempts, leases, instance, held, sw, faults,
-                    enqueued, acks, deliveries>>
+     /\ UNCHANGED <<claimed, claims, attempts, leases, instance, held, sw, lost,
+                    unclaims, enqueued, acks, deliveries>>
 
-\* The claim transaction commits: its compare holds and its lease is alive. A failed
+\* c's claim transaction. n is 0, or which lost response this attempt's is (see Nonces).
+Attempt(c, n) ==
+  LET r == rcv[c]
+  IN [item |-> r.item, rev |-> r.rev, delivered |-> r.delivered, lease |-> r.lease,
+      nonce |-> <<c, r.rev, n>>]
+
+\* The claim transaction a commits: its compare holds and its lease is alive. A failed
 \* compare skips the puts, so only a passing one can fail on a lapsed lease.
-CanClaim(c) == items[rcv[c].item] = rcv[c].rev /\ rcv[c].lease \in leases
-
-\* The nonce c's claim attempt commits with: the marker it writes is <<c, token>>
-NewNonce(c) == <<c, NewRev(rcv[c].item)>>
+CanCommit(a) == items[a.item] = a.rev /\ a.lease \in leases
 
 \* The claim transaction's writes: delete items/<id>; put claimed/<id>, the leased
 \* claims/<id> (value <clientId>:<nonce>), and attempts/<id> = delivered + 1
-Grant(c) ==
-  LET r == rcv[c]
-      i == r.item
+Grant(a) ==
+  LET i == a.item
+      c == a.nonce[1]
   IN /\ items' = [items EXCEPT ![i] = 0]
      /\ claimed' = [claimed EXCEPT ![i] = NewRev(i)]
-     /\ claims' = [claims EXCEPT ![i] = [client |-> Inst(c), nonce |-> NewNonce(c),
-                                          lease |-> r.lease, token |-> NewRev(i),
+     /\ claims' = [claims EXCEPT ![i] = [client |-> Inst(c), nonce |-> a.nonce,
+                                          lease |-> a.lease, token |-> NewRev(i),
                                           holder |-> c]]
-     /\ attempts' = [attempts EXCEPT ![i] = r.delivered + 1]
+     /\ attempts' = [attempts EXCEPT ![i] = a.delivered + 1]
      /\ Bump(i)
+     /\ DropInflight(i)
      /\ deliveries' = [deliveries EXCEPT ![i] = @ + 1]
 
 \* receive() returns the WorkItem w to its caller. If a suspending receive
@@ -330,35 +353,55 @@ Handover(c, w) ==
 \*    failed) or a lapsed lease (LeaseNotFound, review issue 17) starts over.
 ClaimTxn(c) ==
   LET r == rcv[c]
+      a == Attempt(c, 0)
   IN /\ r.pc = "claiming"
-     /\ IF CanClaim(c)
-          THEN /\ Grant(c)
+     /\ IF CanCommit(a)
+          THEN /\ Grant(a)
                /\ Handover(c, [item |-> r.item, token |-> NewRev(r.item),
-                               attempt |-> r.delivered + 1, nonce |-> NewNonce(c)])
+                               attempt |-> r.delivered + 1, nonce |-> a.nonce])
           ELSE /\ rcv' = [rcv EXCEPT ![c] = IdleReceive(c)]
                /\ UNCHANGED <<items, claimed, claims, attempts, rev, deliveries, held,
-                              unclaims>>
+                              unclaims, inflight>>
      /\ UNCHANGED <<dlq, leases, instance, sw, lost, enqueued, acks>>
 
-\* 3'. The claim transaction's response is lost (a timeout, a leader change), so the
-\*     commit may or may not have landed. claimHead() catches the exception, and since it
-\*     isn't LeaseNotFound, reconciles (review issue 50).
+\* 3'. The claim transaction gets no answer (a timeout, a leader change). claimHead()
+\*     catches the exception, and since it isn't LeaseNotFound or another outright refusal,
+\*     reconciles (review issue 50). The transaction itself is still in flight.
 ClaimLost(c) ==
-  /\ rcv[c].pc = "claiming"
-  /\ lost < MaxLost
-  /\ \/ /\ CanClaim(c)                                               \* it committed
-        /\ Grant(c)
-        /\ rcv' = [rcv EXCEPT ![c].pc = "reconciling", ![c].nonce = NewNonce(c)]
-     \/ /\ UNCHANGED <<items, claimed, claims, attempts, rev, deliveries>> \* it didn't
-        /\ rcv' = [rcv EXCEPT ![c].pc = "reconciling"]
-  /\ lost' = lost + 1
-  /\ UNCHANGED <<dlq, leases, instance, held, sw, unclaims, enqueued, acks>>
+  LET a == Attempt(c, lost + 1)
+  IN /\ rcv[c].pc = "claiming"
+     /\ lost < MaxLost
+     /\ lost' = lost + 1
+     /\ inflight' = IF CanCommit(a) THEN inflight \cup {a} ELSE inflight
+     /\ rcv' = [rcv EXCEPT ![c].pc = "reconciling", ![c].nonce = a.nonce]
+     /\ UNCHANGED <<etcd, instance, held, sw, unclaims, enqueued, acks, deliveries>>
+
+\* 3''. An unanswered claim transaction commits: before its consumer re-reads the marker,
+\*      after it, or never (this isn't fair). It can at any time until the item leaves the
+\*      revision it is guarded on, or its lease lapses, whatever its consumer made of it.
+LateCommit ==
+  \E a \in inflight :
+    /\ CanCommit(a)
+    /\ Grant(a)
+    /\ UNCHANGED <<dlq, leases, instance, rcv, held, sw, lost, unclaims, enqueued, acks>>
+
+\* reconcileClaim() records c's attempt in unresolvedClaims, keyed by its marker, for the
+\* sweeper to settle, and returns null. Entries for one item don't replace each other:
+\* when two threads of one instance both lose a claim, the one that committed stays
+\* recorded.
+Record(c) ==
+  LET r == rcv[c]
+  IN unresolved' = [unresolved EXCEPT ![Inst(c)] = @ \cup
+                      {[item |-> r.item, attempt |-> r.delivered + 1, rev |-> r.rev,
+                        nonce |-> r.nonce]}]
 
 \* 4. reconcileClaim(): getResponse(claims/<id>). The claim is its own if the marker holds
 \*    this attempt's value, <clientId>:<nonce>, on the lease it claimed with. Threads
 \*    sharing the instance share its clientId and lease but not the nonce. The WorkItem
 \*    then gets the marker's create revision as its token. Otherwise receive() rethrows,
-\*    and the caller receives again.
+\*    and the caller receives again. No marker proves nothing: the claim may still commit,
+\*    and would then hold its item on a healthy lease, so it is recorded. Another claim's
+\*    marker does: the item has left the revision this one is guarded on.
 Reconcile(c) ==
   LET r == rcv[c]
       m == claims[r.item]
@@ -367,25 +410,21 @@ Reconcile(c) ==
      /\ IF ours
           THEN Handover(c, [item |-> r.item, token |-> m.token,
                             attempt |-> r.delivered + 1, nonce |-> r.nonce])
+               /\ UNCHANGED unresolved
           ELSE /\ rcv' = [rcv EXCEPT ![c] = IdleReceive(c)]
+               /\ IF m = None THEN Record(c) ELSE UNCHANGED unresolved
                /\ UNCHANGED <<held, unclaims>>
-     /\ UNCHANGED <<etcd, instance, sw, lost, enqueued, acks, deliveries>>
+     /\ UNCHANGED <<etcd, keepAlive, sw, lost, inflight, enqueued, acks, deliveries>>
 
-\* 4'. The re-read fails too. The claim may have committed and would then hold its item
-\*     on a healthy lease, so reconcileClaim() records it in unresolvedClaims, keyed by
-\*     this attempt's marker, for the sweeper to release, and returns null. receive()
-\*     rethrows. Entries for one item don't replace each other: when two threads of one
-\*     instance both lose a claim and its re-read, the one that committed stays recorded.
+\* 4'. The re-read fails too, so the claim is recorded whatever became of it
 ReconcileLost(c) ==
-  LET r == rcv[c]
-  IN /\ r.pc = "reconciling"
-     /\ lost < MaxLost
-     /\ lost' = lost + 1
-     /\ unresolved' = [unresolved EXCEPT ![Inst(c)] = @ \cup
-                         {[item |-> r.item, attempt |-> r.delivered + 1,
-                           nonce |-> r.nonce]}]
-     /\ rcv' = [rcv EXCEPT ![c] = IdleReceive(c)]
-     /\ UNCHANGED <<etcd, keepAlive, held, sw, unclaims, enqueued, acks, deliveries>>
+  /\ rcv[c].pc = "reconciling"
+  /\ lost < MaxLost
+  /\ lost' = lost + 1
+  /\ Record(c)
+  /\ rcv' = [rcv EXCEPT ![c] = IdleReceive(c)]
+  /\ UNCHANGED <<etcd, keepAlive, held, sw, unclaims, inflight, enqueued, acks,
+                 deliveries>>
 
 ---------------------------------------------------------------------------
 (* A consumer's WorkItems *)
@@ -474,8 +513,9 @@ Lapse(x, g) ==
      /\ leases' = leases \ {l}
      /\ expiries' = IF g = leaseGen[x] THEN expiries + 1 ELSE expiries
      /\ claims' = [i \in Items |-> IF i \in gone THEN None ELSE claims[i]]
+     /\ inflight' = {a \in inflight : a.lease # l}
      /\ UNCHANGED <<rev, items, claimed, attempts, dlq, leaseGen, unresolved, rcv, held,
-                    sw, faults, enqueued, acks, deliveries>>
+                    sw, lost, unclaims, enqueued, acks, deliveries>>
 
 \* SelfHealingKeepAlive heals a lapsed lease by granting a new one, which later claims
 \* use. The establish hook is { true }: lapsed claims stay lost.
@@ -486,9 +526,9 @@ Heal(x) ==
   /\ UNCHANGED <<rev, items, claimed, claims, attempts, dlq, expiries, unresolved, rcv,
                  held, sw, faults, enqueued, acks, deliveries>>
 
-\* jetcd's client-side deadline fires, and timeToLive can't confirm the lease, so the
-\* healer grants a new lease while etcd still holds the old one (review issue 9). The old
-\* lease lapses later, unrenewed.
+\* jetcd's client-side deadline fires, and etcd refuses the healer's keepAliveOnce for a
+\* reason other than a missing lease, so the healer grants a new lease while etcd still
+\* holds the old one (review issue 9). The old lease lapses later, unrenewed.
 Regrant(x) ==
   /\ <<x, leaseGen[x]>> \in leases
   /\ expiries < MaxExpiries
@@ -563,9 +603,15 @@ SweepMove(s) ==
 \* for the next sweep. A transaction that committed but got no answer only delays the
 \* entry's removal: the next read finds another nonce, or no marker.
 
-\* 1. getResponse(claims/<id>) for an entry. If the marker holds that attempt's value, the
-\*    claim committed and is released next. Otherwise it never committed, or it was
-\*    reclaimed, and the entry is dropped (remove(claimMarker, claim)).
+\* 1. getResponse(items/<id>), then getResponse(claims/<id>), for an entry. If the marker
+\*    holds that attempt's value, the claim committed and is released next. Otherwise, if
+\*    the item has left the revision the claim is guarded on, the claim was reclaimed or
+\*    can never commit, and the entry is dropped (remove(claimMarker, claim)). While the
+\*    item is still there, the claim may yet commit, so the entry is kept: nothing happens.
+\*    The two reads are one action here, at the time of the second. An item that has left
+\*    a revision never returns to it, so what the first read showed still holds then. The
+\*    other order would be wrong: the claim could commit between a read that finds no
+\*    marker and one that finds the item gone.
 ReleaseRead(s) ==
   /\ sw[s].pc = "idle"
   /\ Inst(s) = s
@@ -577,7 +623,8 @@ ReleaseRead(s) ==
                                               rev |-> m.token, att |-> e.attempt,
                                               nonce |-> e.nonce]]
                  /\ UNCHANGED unresolved
-            ELSE /\ unresolved' = [unresolved EXCEPT ![s] = @ \ {e}]
+            ELSE /\ items[i] # e.rev
+                 /\ unresolved' = [unresolved EXCEPT ![s] = @ \ {e}]
                  /\ UNCHANGED sw
   /\ UNCHANGED <<etcd, keepAlive, rcv, held, faults, enqueued, acks, deliveries>>
 
@@ -586,13 +633,13 @@ ReleaseRead(s) ==
 \*    (remove(claimMarker, claim)).
 ReleaseTxn(s) ==
   LET i == Cur(s)
-      e == [item |-> i, attempt |-> sw[s].att, nonce |-> sw[s].nonce]
+      n == sw[s].nonce
       m == claims[i]
   IN /\ sw[s].pc = "releasing"
-     /\ IF HoldsValue(m, s, e.nonce) /\ m.token = sw[s].rev
-          THEN GivenBack(i, e.attempt)
+     /\ IF HoldsValue(m, s, n) /\ m.token = sw[s].rev
+          THEN GivenBack(i, sw[s].att)
           ELSE UNCHANGED <<items, claims, claimed, attempts, rev, deliveries>>
-     /\ unresolved' = [unresolved EXCEPT ![s] = @ \ {e}]
+     /\ unresolved' = [unresolved EXCEPT ![s] = {e \in @ : e.nonce # n}]
      /\ sw' = [sw EXCEPT ![s] = IdleSweep]
      /\ UNCHANGED <<dlq, leases, keepAlive, rcv, held, faults, enqueued, acks>>
 
@@ -618,9 +665,10 @@ Next ==
   \/ Enqueue
   \/ \E c \in Consumers : Receive(c) \/ Finish(c) \/ Sweep(c)
   \/ \E x \in Instances : LeaseStep(x)
+  \/ LateCommit
 
 \* Every step of the code is fair. The faults (lapses, early re-grants, lost responses,
-\* cancelled receives) are not.
+\* late commits, cancelled receives) are not.
 Fairness ==
   /\ \A c \in Consumers :
        /\ WF_vars(ReadHead(c))
@@ -699,9 +747,9 @@ LiveClaimHasOneHolder ==
 
 \* Every live claim is known to the consumer it was granted to. That consumer has its
 \* WorkItem, or is still reconciling the claim whose response was lost, or its instance
-\* recorded the claim in unresolvedClaims after the re-read failed too. Such a claim waits
-\* for the sweeper, which releases it (EveryItemFinishes and the mutants check that it
-\* does). A claim nobody knows about sits on a healthy lease, and its item stays invisible
+\* recorded the claim in unresolvedClaims. That covers a claim that commits long after its
+\* consumer gave up on it, too. A recorded claim waits for the sweeper, which releases it
+\* (EveryItemFinishes and the mutants check that it does). A claim nobody knows about sits on a healthy lease, and its item stays invisible
 \* until the instance closes (review issues 50 and 22).
 NoStrandedClaim ==
   \A i \in Items : claims[i] # None =>

@@ -48,6 +48,7 @@ import io.etcd.recipes.common.getChildCount
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.putOption
+import io.etcd.recipes.common.recheckUntilAnswered
 import io.etcd.recipes.common.retryRpc
 import io.etcd.recipes.common.selfHealingKeepAlive
 import io.etcd.recipes.common.setTo
@@ -218,13 +219,20 @@ constructor(
       }
     }
 
-    // checkWaiterCount() off the waiter's thread, where a failed read has no caller to reach
+    val watchFailure = AtomicReference<Throwable?>(null)
+
+    // checkWaiterCount() off the waiter's thread, where a failed read has no caller to reach:
+    // the event that prompted it won't come again, so it is repeated until etcd answers
     fun recheck() {
-      try {
-        checkWaiterCount()
-      } catch (e: EtcdRecipeRuntimeException) {
-        recordException(e)
-      }
+      recheckUntilAnswered(
+        resilience.watch.retryPolicy,
+        waitEnded = { pause -> keepAliveClosed.waitUntilTrue(pause) },
+        onFailure = { e -> recordException(e) },
+        onAbandoned = { e ->
+          watchFailure.store(e)
+          closeKeepAlive()
+        },
+      ) { checkWaiterCount() }
     }
 
     // Register a cancellation hook so close() can unblock this waiter.
@@ -310,7 +318,6 @@ constructor(
                 if (observedRevision > 0L) withRevision(observedRevision + 1)
                 isPrefix(true)
               }
-            val watchFailure = AtomicReference<Throwable?>(null)
 
             // A ready-key DELETE or waiter PUT can be lost while the watch stream is
             // fatally dead. After each recovery, checkWaiterCount() re-probes both
@@ -359,12 +366,16 @@ constructor(
                     }
                 },
               ) {
-                // Check one more time in case watch missed the delete just after last check
-                checkWaiterCount()
-
-                val signalled = keepAliveClosed.waitUntilTrueWithInterruption(timeout)
-                // A timeout stops counting this waiter: closeKeepAlive() deletes its key
-                if (!signalled) closeKeepAlive()
+                val signalled =
+                  try {
+                    // Check one more time in case watch missed the delete just after last check
+                    checkWaiterCount()
+                    keepAliveClosed.waitUntilTrueWithInterruption(timeout)
+                  } finally {
+                    // Stops counting this waiter, whose key it deletes, on a timeout or a failure.
+                    // It also ends a recheck still trying, so the watch can close.
+                    closeKeepAlive()
+                  }
 
                 watchFailure.load()?.let { cause ->
                   throw EtcdRecipeRuntimeException("Barrier watch on $barrierPath failed while waiting", cause)

@@ -43,7 +43,8 @@ internal fun Client.createUniqueKey(
 ): String = createUniqueKeys(listOf(value), rpc) { listOf(newKey()) }.single()
 
 // The all-or-nothing form for batches: every key is written, or none is and all are
-// redrawn.
+// redrawn. A batch too big for one transaction fails rather than being split, which would
+// give up the all-or-nothing.
 internal fun Client.createUniqueKeys(
   values: List<ByteSequence>,
   rpc: RpcResilience,
@@ -53,11 +54,29 @@ internal fun Client.createUniqueKeys(
     val keys = newKeys()
     check(keys.size == values.size) { "Expected ${values.size} keys, got ${keys.size}" }
     val created =
-      transaction(rpc) {
-        If(*keys.map { it.doesNotExist }.toTypedArray())
-        Then(*keys.zip(values) { key, value -> key setTo value }.toTypedArray())
-      }.isSucceeded
+      try {
+        transaction(rpc) {
+          If(*keys.map { it.doesNotExist }.toTypedArray())
+          Then(*keys.zip(values) { key, value -> key setTo value }.toTypedArray())
+        }.isSucceeded
+      } catch (e: EtcdRecipeRuntimeException) {
+        throw if (e.isTooManyOperations()) batchTooBig(values.size, e) else e
+      }
     if (created) return keys
   }
   throw EtcdRecipeRuntimeException("No unique key after $MAX_KEY_ATTEMPTS attempts")
 }
+
+private fun batchTooBig(
+  size: Int,
+  cause: Throwable,
+) = EtcdRecipeRuntimeException(
+  "Can't enqueue $size items at once: etcd limits the operations in a transaction " +
+    "(its --max-txn-ops setting, 128 by default). Enqueue smaller batches or raise the limit.",
+  cause,
+)
+
+// etcd rejects such a transaction outright, with a generic INVALID_ARGUMENT status
+private fun Throwable.isTooManyOperations(): Boolean =
+  generateSequence(this) { it.cause.takeIf { c -> c !== it } }
+    .any { it.message.orEmpty().contains("too many operations in txn request") }

@@ -42,6 +42,7 @@ import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.concurrent.thread
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -50,7 +51,8 @@ import kotlin.time.Duration.Companion.seconds
  *
  * - `close()` waits for a term won through the watch, as it does for one won at `start()`;
  * - a step-down can't let a second term start while the first is still unwinding;
- * - a step-down's interrupt that lands during the term's cleanup can't leave `close()` hanging;
+ * - a step-down's interrupt never lands once `takeLeadership` has returned, and an interrupt
+ *   from elsewhere during the term's cleanup can't leave `close()` hanging;
  * - an attempt that fails (not a lost CAS) is retried rather than leaving the election
  *   leaderless;
  * - `start()` can't hang: not on a single-thread executor, not on a closed client, and a
@@ -169,6 +171,42 @@ class LeaderSelectorCandidacyTests : StringSpec() {
         selector.stepDownFromLeadership(null)
         withClue("the candidacy never finished") { selector.waitOnLeadershipComplete(15.seconds) shouldBe true }
         withClue("close() hung") { finishesWithin(15) { selector.close() } shouldBe true }
+        client.deleteChildren(path)
+      }
+    }
+
+    "a step-down never interrupts the cleanup after takeLeadership returned" {
+      connectToEtcd(urls) { client ->
+        val path = "$base/no-late-interrupt"
+        client.deleteChildren(path)
+        val interruptedCleanups = AtomicInt(0)
+        val selector =
+          LeaderSelector(
+            client,
+            path,
+            object : LeaderSelectorListenerAdapter() {
+              // Returns the instant the step-down releases the term, before it interrupts
+              override fun takeLeadership(selector: LeaderSelector) {
+                while (!selector.isFinished) Thread.onSpinWait()
+              }
+
+              override fun relinquishLeadership(selector: LeaderSelector) {
+                try {
+                  Thread.sleep(20)
+                } catch (_: InterruptedException) {
+                  interruptedCleanups.incrementAndFetch()
+                }
+              }
+            },
+          )
+        repeat(100) {
+          selector.start()
+          pollUntil(10.seconds, 1.milliseconds) { selector.isLeader } shouldBe true
+          Thread.sleep(2) // let takeLeadership start spinning
+          selector.stepDownFromLeadership(null)
+          selector.close()
+        }
+        withClue("step-downs interrupted a term's cleanup") { interruptedCleanups.load() shouldBe 0 }
         client.deleteChildren(path)
       }
     }

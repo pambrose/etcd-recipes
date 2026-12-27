@@ -108,7 +108,7 @@ class PathChildrenCache
   enum class StartMode {
     /**
      * cache will _not_ be primed. i.e. it will start empty and you will receive
-     * events for all nodes added, etc.
+     * events for all nodes added, etc., from the moment start() is called.
      */
     NORMAL,
 
@@ -137,8 +137,12 @@ class PathChildrenCache
    * [StartMode.POST_INITIALIZED_EVENT]) the snapshot loads on the executor; when it can't
    * load, the cache never watches, reports [io.etcd.recipes.common.ConnectionState.LOST],
    * and fires no INITIALIZED. With [waitOnStartComplete], that failure is thrown here.
+   *
+   * [StartMode.NORMAL] makes one read, to learn the revision to watch from. When that fails, or
+   * a primed start's executor refuses the load, this throws and the cache is still unstarted.
    */
   @JvmOverloads
+  @Suppress("TooGenericExceptionCaught")
   fun start(
     mode: StartMode,
     waitOnStartComplete: Boolean = true,
@@ -148,15 +152,11 @@ class PathChildrenCache
         throw EtcdRecipeRuntimeException("start() already called")
       checkCloseNotCalled()
       startCalled.store(true)
-
-      if (mode == StartMode.BUILD_INITIAL_CACHE || mode == StartMode.POST_INITIALIZED_EVENT) {
-        executor.execute {
-          withRecipeLoggingContext { loadDataAndStartWatcher(mode == StartMode.POST_INITIALIZED_EVENT) }
-        }
-      } else {
-        // NORMAL mode: no snapshot, just start watching from now.
-        setupWatcher(0L)
-        startThreadComplete.set(true)
+      try {
+        launch(mode)
+      } catch (e: Throwable) {
+        startCalled.store(false) // or close() would wait for a load that never runs
+        throw e
       }
     }
 
@@ -165,6 +165,20 @@ class PathChildrenCache
       waitOnStartComplete()
 
     return this
+  }
+
+  private fun launch(mode: StartMode) {
+    if (mode == StartMode.NORMAL) {
+      // No snapshot, just every change from now on. "Now" is the revision read here, not
+      // whenever the watch goes live: a child created in between would be missed for good.
+      val now = client.getResponse(trailingPath, getOption { isPrefix(true).withCountOnly(true) }, resilience.rpc)
+      setupWatcher(now.header.revision + 1)
+      startThreadComplete.set(true)
+    } else {
+      executor.execute {
+        withRecipeLoggingContext { loadDataAndStartWatcher(mode == StartMode.POST_INITIALIZED_EVENT) }
+      }
+    }
   }
 
   fun addListener(listener: PathChildrenCacheListener) {
@@ -247,9 +261,7 @@ class PathChildrenCache
 
   private fun setupWatcher(startRevision: Long) {
     logger.debug { "Setting up watch for $trailingPath at rev $startRevision" }
-    val watchOption = watchOption {
-      isPrefix(true).also { if (startRevision > 0L) it.withRevision(startRevision) }
-    }
+    val watchOption = watchOption { isPrefix(true).withRevision(startRevision) }
     watcher = withRecipeLoggingContext {
       client.watcher(
         trailingPath,
@@ -407,16 +419,15 @@ class PathChildrenCache
 
   @Synchronized
   override fun doClose() {
-    checkStartCalled()
-
     // Wait for the background loader before touching the watcher: in
     // BUILD_INITIAL_CACHE / POST_INITIALIZED_EVENT modes the watcher is
     // assigned inside loadDataAndStartWatcher() running on `executor`. If
     // close() runs before that task assigns `watcher`, closing here first
     // would no-op on a null reference and the later-assigned watcher (and
     // its dispatcher executor) would leak. A close() from an INITIALIZED
-    // listener runs on the loader itself, which then skips the watch.
-    if (Thread.currentThread() !== loaderThread)
+    // listener runs on the loader itself, which then skips the watch. A cache
+    // that never started has no loader.
+    if (startCalled.load() && Thread.currentThread() !== loaderThread)
       startThreadComplete.waitUntilTrue()
 
     watcher?.close()

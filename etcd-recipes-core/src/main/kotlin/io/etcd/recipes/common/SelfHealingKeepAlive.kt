@@ -23,7 +23,6 @@ import io.etcd.jetcd.common.exception.ErrorCode
 import io.etcd.jetcd.common.exception.EtcdException
 import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
-import io.etcd.jetcd.options.LeaseOption
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.jetcd.support.Observers
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -49,9 +48,9 @@ private val logger = KotlinLogging.logger {}
  * kept, so renewal resumes by itself; those surface as [LeaseEvent.Suspended], then
  * [LeaseEvent.Restored] with the same old and new id once a renewal succeeds.
  * What jetcd reports as *gone* — `onCompleted` (renewal stopped past the TTL) or a
- * NOT_FOUND "requested lease not found" — triggers healing: re-grant the lease,
- * re-run the establish hook to re-create the owned keys, and re-register the
- * keep-alive, paced by the configured [RetryPolicy].
+ * NOT_FOUND "requested lease not found" — triggers healing: resume renewing the lease if
+ * etcd still holds it after all, else re-grant it, re-run the establish hook to re-create
+ * the owned keys, and re-register the keep-alive, paced by the configured [RetryPolicy].
  *
  * Threading: jetcd delivers lease-stream callbacks on its own scheduler; everything
  * here hops onto a dedicated single-thread executor so the blocking heal RPCs (and
@@ -265,14 +264,13 @@ class SelfHealingKeepAlive internal constructor(
   // jetcd reports a lease "gone" from its own client-side deadline (last renewal + TTL),
   // not from etcd. After an etcd leader change the new leader extends every lease, so the
   // lease — and the keys bound to it — can still be alive. Re-granting then makes the
-  // establish CAS lose to this recipe's own still-live key, and the old lease lapses
-  // unrenewed a few seconds later. So ask etcd first: if the lease is alive, resume
-  // renewing it. An unknown answer falls back to re-granting, the pre-existing behavior.
+  // establish CAS lose to this recipe's own still-live key, which ends healing for good,
+  // and the old lease lapses unrenewed a few seconds later. So try to renew it first, and if
+  // that works, resume renewing it.
   @Suppress("ReturnCount")
   private fun resumeIfStillAlive(expiredLeaseId: Long): Boolean {
     val current = lease?.takeIf { it.id == expiredLeaseId } ?: return false
-    val remaining = remainingTtlSecs(expiredLeaseId)
-    if (remaining <= 0) return false
+    if (!renewOnce(expiredLeaseId)) return false
     synchronized(lock) {
       if (closed.load()) return true
       registration?.close()
@@ -280,25 +278,27 @@ class SelfHealingKeepAlive internal constructor(
     }
     healing = false
     healthy = true
-    logger.info { "Lease $expiredLeaseId was still alive in etcd (${remaining}s left); resumed renewing it" }
+    logger.info { "Lease $expiredLeaseId was still alive in etcd; resumed renewing it" }
     emit(LeaseEvent.Restored(expiredLeaseId, expiredLeaseId))
     return true
   }
 
-  // The lease's remaining TTL in etcd, or -1 when it is gone or the answer is unknown.
+  // Whether etcd still held the lease, now renewed for a full TTL. (Its remaining TTL can't
+  // tell: etcd rounds that down, so it reads 0 for all of a live lease's last second.) When
+  // etcd says the lease is gone, so are its keys. Throws when there was no answer: the lease
+  // may still be alive, so the heal asks again later rather than re-grant. Any other refusal
+  // (no permission to renew, say) would never change, so it counts as gone.
   @Suppress("TooGenericExceptionCaught")
-  private fun remainingTtlSecs(leaseId: Long): Long =
+  private fun renewOnce(leaseId: Long): Boolean =
     try {
       client.leaseClient
-        .timeToLive(leaseId, LeaseOption.DEFAULT)
+        .keepAliveOnce(leaseId)
         .get(resilience.healOperationTimeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
-        .ttl
-    } catch (e: InterruptedException) {
-      Thread.currentThread().interrupt()
-      -1L
+      true
     } catch (e: Exception) {
-      logger.debug(e) { "timeToLive($leaseId) failed; re-granting" }
-      -1L
+      if (e is InterruptedException || e.isRetriableRpcFailure()) throw e
+      if (!e.isLeaseNotFound()) logger.debug(e) { "keepAliveOnce($leaseId) was refused; re-granting" }
+      false
     }
 
   // Returns false (after emitting Failed) when the establish hook declines the new

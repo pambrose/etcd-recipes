@@ -31,7 +31,6 @@ import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.asInt
 import io.etcd.recipes.common.asLong
 import io.etcd.recipes.common.asString
-import io.etcd.recipes.common.doesExist
 import io.etcd.recipes.common.getOption
 
 private const val MAX_GET_ATTEMPTS = 10 // mirrors KVExtensions
@@ -159,7 +158,7 @@ suspend fun Client.awaitCompact(
 suspend fun Client.awaitIsKeyPresent(
   keyName: String,
   rpc: RpcResilience = RpcResilience.DEFAULT,
-): Boolean = awaitTransaction(rpc) { If(keyName.doesExist) }.isSucceeded
+): Boolean = awaitGetResponse(keyName, getOption { withCountOnly(true) }, rpc).count > 0L
 
 /** Suspending twin of `isKeyNotPresent`. */
 suspend fun Client.awaitIsKeyNotPresent(

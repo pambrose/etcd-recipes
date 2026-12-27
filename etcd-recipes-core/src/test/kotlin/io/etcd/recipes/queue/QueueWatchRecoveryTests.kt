@@ -55,6 +55,8 @@ class QueueWatchRecoveryTests : StringSpec() {
   private class QueueMocks(
     /** GET calls up to this count return an empty queue; later ones return the item. */
     private val emptyGets: Int,
+    /** GET calls (by number, from 1) that fail. */
+    private val failedGets: Set<Int> = emptySet(),
   ) {
     val listeners = CopyOnWriteArrayList<Watch.Listener>()
     val options = CopyOnWriteArrayList<WatchOption>()
@@ -81,7 +83,12 @@ class QueueWatchRecoveryTests : StringSpec() {
         every { kvClient } returns
           mockk<KV> {
             every { get(any<ByteSequence>(), any()) } answers {
-              CompletableFuture.completedFuture(getResponse())
+              if (getCount.load() + 1 in failedGets) {
+                getCount.incrementAndFetch()
+                CompletableFuture.failedFuture(IllegalStateException("etcd unavailable again"))
+              } else {
+                CompletableFuture.completedFuture(getResponse())
+              }
             }
             every { txn() } returns
               mockk<Txn> {
@@ -151,6 +158,21 @@ class QueueWatchRecoveryTests : StringSpec() {
 
         pollUntil(10.seconds) { result.load() != null || error.load() != null } shouldBe true
         error.load() shouldBe null
+        result.load()!!.asString shouldBe "hello"
+        worker.join(5_000)
+      }
+    }
+
+    "parked dequeue delivers an item although the first re-poll after a recovery fails" {
+      // GETs #1 and #2 see an empty queue, #3 (the recovery re-poll) fails, later ones see the item.
+      val mocks = QueueMocks(emptyGets = 2, failedGets = [3])
+      val result = AtomicReference<ByteSequence?>(null)
+
+      DistributedQueue(mocks.client, "/queue/recovery").use { queue ->
+        val worker = thread(isDaemon = true) { result.store(queue.dequeue()) }
+        pollUntil(5.seconds) { mocks.listeners.size == 1 } shouldBe true
+        mocks.listeners.first().die()
+        pollUntil(10.seconds) { result.load() != null } shouldBe true
         result.load()!!.asString shouldBe "hello"
         worker.join(5_000)
       }

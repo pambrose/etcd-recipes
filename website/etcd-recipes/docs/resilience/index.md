@@ -182,7 +182,7 @@ single latency-sensitive read can be tighter than the recipe holding it:
 
 A recipe threads its own `resilience.rpc` through every RPC it makes: its reads and
 writes, the initial grant and the revokes of a self-healing lease (`selfHealingKeepAlive`
-takes the budget as its `rpc` parameter; a heal's re-grant uses `healOperationTimeout`),
+takes the budget as its `rpc` parameter; a heal's RPCs use `healOperationTimeout`),
 and `ServiceDiscovery`'s queries and the caches it hands out. So a recipe configured with
 a short `operationTimeout` reports an unreachable etcd on that timescale, rather than
 after the default budget's retries.

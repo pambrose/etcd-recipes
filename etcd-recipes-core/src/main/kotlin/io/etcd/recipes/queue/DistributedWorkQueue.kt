@@ -29,11 +29,13 @@ import io.etcd.jetcd.op.CmpTarget
 import io.etcd.jetcd.op.Op
 import io.etcd.jetcd.options.GetOption.SortTarget
 import io.etcd.jetcd.watch.WatchEvent
+import io.etcd.recipes.common.DeadlinePassedException
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.LeaseEvent
 import io.etcd.recipes.common.LeaseListener
 import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.SelfHealingKeepAlive
 import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.WatchRecoveryListener
@@ -48,14 +50,18 @@ import io.etcd.recipes.common.getKeyValuePairs
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.getValue
+import io.etcd.recipes.common.hasPassed
 import io.etcd.recipes.common.isLeaseNotFound
+import io.etcd.recipes.common.isRetriableRpcFailure
 import io.etcd.recipes.common.putOption
+import io.etcd.recipes.common.readWithin
 import io.etcd.recipes.common.selfHealingKeepAlive
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.withWatcher
 import io.github.oshai.kotlinlogging.KotlinLogging
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -134,9 +140,9 @@ class DistributedWorkQueue
   // True while consecutive reclaim sweeps fail, so a persistent failure is recorded once.
   private val sweepFailing = AtomicBoolean(false)
 
-  // Claims whose transaction got no answer and couldn't be re-read, by claim marker (not item
-  // id: threads sharing this instance can have several unresolved attempts on one item, and
-  // only one of them may have committed). The sweeper releases any that committed.
+  // Claims whose transaction got no answer and that aren't known to have failed, by claim marker
+  // (not item id: threads sharing this instance can have several unresolved attempts on one item,
+  // and only one of them may have committed). The sweeper releases any that committed.
   private val unresolvedClaims = ConcurrentHashMap<String, UnresolvedClaim>()
 
   // When a receive last swept for orphans because the queue looked empty: that sweep runs at
@@ -238,14 +244,21 @@ class DistributedWorkQueue
     resilience.metrics.recordQueue("enqueue", queuePath, start.elapsedNow())
   }
 
-  /** Enqueues every value in one transaction (all-or-nothing), preserving order. */
+  /**
+   * Enqueues every value in one transaction (all-or-nothing), preserving order.
+   *
+   * A batch is limited by etcd's `--max-txn-ops` setting, 128 operations by default: a larger
+   * one enqueues nothing and throws an [EtcdRecipeRuntimeException] that says so.
+   */
   fun enqueueAll(values: Collection<ByteSequence>) {
     checkCloseNotCalled()
     if (values.isEmpty()) return
     val start = TimeSource.Monotonic.markNow()
     client.createUniqueKeys(values.toList(), resilience.rpc) {
       val millis = System.currentTimeMillis()
-      values.indices.map { index -> batchKeyFormat.format(itemsPath, millis, index, randomId(ITEM_KEY_SUFFIX_LENGTH)) }
+      values.indices.map { index ->
+        batchKeyFormat.format(Locale.ROOT, itemsPath, millis, index, randomId(ITEM_KEY_SUFFIX_LENGTH))
+      }
     }
     resilience.metrics.recordQueue("enqueue", queuePath, start.elapsedNow())
   }
@@ -253,7 +266,11 @@ class DistributedWorkQueue
   /** Blocking receive: waits until an item can be claimed. */
   fun receive(): WorkItem = checkNotNull(receiveWithDeadline(null)) { "unbounded receive returned empty" }
 
-  /** Bounded receive: a claimed item, or null once [timeout] elapses without one. */
+  /**
+   * Bounded receive: a claimed item, or null once [timeout] elapses without one. When etcd stops
+   * answering, this returns within about half a second of [timeout] unless it is claiming an
+   * item just then, which isn't cut short.
+   */
   fun receive(timeout: Duration): WorkItem? {
     require(timeout > Duration.ZERO) { "Timeout must be positive: $timeout" }
     return receiveWithDeadline(TimeSource.Monotonic.markNow() + timeout)
@@ -268,8 +285,8 @@ class DistributedWorkQueue
   fun tryReceive(): WorkItem? {
     checkCloseNotCalled()
     val start = TimeSource.Monotonic.markNow()
-    promoteMatured()
-    val item = claimHead(null).item ?: if (sweepIfDue()) claimHead(null).item else null
+    promoteMatured(null)
+    val item = claimHead(null).item ?: if (sweepIfDue(null)) claimHead(null).item else null
     return item?.also { recordReceive(start) }
   }
 
@@ -379,30 +396,46 @@ class DistributedWorkQueue
     val attempts: Int,
   )
 
+  private fun receiveWithDeadline(deadline: ComparableTimeMark?): WorkItem? =
+    try {
+      receiveBefore(deadline)
+    } catch (e: DeadlinePassedException) {
+      logger.debug(e) { "Ran out of time reading $queuePath" }
+      null
+    }
+
+  // [deadline] bounds the reads only. A transaction is never cut short: a claim, say, could
+  // still commit after its caller had given up, and hold its item.
   @Suppress("ReturnCount")
-  private fun receiveWithDeadline(deadline: ComparableTimeMark?): WorkItem? {
+  private fun receiveBefore(deadline: ComparableTimeMark?): WorkItem? {
     val start = TimeSource.Monotonic.markNow()
     while (true) {
       checkCloseNotCalled()
-      promoteMatured()
+      promoteMatured(deadline)
       claimHead(deadline).item?.let { return it.also { recordReceive(start) } }
-      val swept = sweepIfDue()
+      val swept = sweepIfDue(deadline)
       val attempt = claimHead(deadline)
       attempt.item?.let { return it.also { recordReceive(start) } }
-      if (deadline != null && deadline.hasPassedNow()) return null
+      if (deadline.hasPassed()) return null
       // A sweep skipped for being too soon after the last one runs once it's due
       awaitItem(deadline, attempt.emptyAtRevision, if (swept) null else untilSweepDue())
     }
   }
 
+  // [read] with the time left before [deadline], or all of the RPC budget when there is none
+  private inline fun <T> reading(
+    deadline: ComparableTimeMark?,
+    read: (RpcResilience) -> T,
+  ): T = readWithin(resilience.rpc, deadline, read)
+
   private fun recordReceive(start: ComparableTimeMark) =
     resilience.metrics.recordQueue("receive", queuePath, start.elapsedNow())
 
   // Reclaims orphans for a receive that found the queue empty, unless one did so moments ago.
-  private fun sweepIfDue(): Boolean {
+  private fun sweepIfDue(deadline: ComparableTimeMark?): Boolean {
     if (untilSweepDue() > Duration.ZERO) return false
     lastEmptySweep = TimeSource.Monotonic.markNow()
-    reclaimOrphans()
+    reclaimOrphans(deadline)
     return true
   }
 
@@ -426,10 +459,10 @@ class DistributedWorkQueue
   @Suppress("ReturnCount", "TooGenericExceptionCaught", "LoopWithTooManyJumpStatements")
   private fun claimHead(deadline: ComparableTimeMark?): ClaimAttempt {
     while (true) {
-      val response = client.getFirstChild(itemsPath, SortTarget.KEY, resilience.rpc)
+      val response = reading(deadline) { client.getFirstChild(itemsPath, SortTarget.KEY, it) }
       val head = response.kvs.firstOrNull() ?: return ClaimAttempt(null, response.header.revision)
       val id = head.key.asString.substringAfterLast('/')
-      val delivered = client.getValue("$attemptsPath/$id", 0, resilience.rpc)
+      val delivered = reading(deadline) { client.getValue("$attemptsPath/$id", 0, it) }
       if (delivered >= config.maxDeliveries) {
         deadLetterExhausted(head, id, delivered)
         continue
@@ -453,7 +486,10 @@ class DistributedWorkQueue
           // The commit may have landed even though its response didn't: if the claim marker
           // is ours, the item is ours, and returning it keeps the claim from being stranded.
           if (!e.isLeaseNotFound()) {
-            reconcileClaim(id, head.value, attempt, leaseId, marker)?.let { return ClaimAttempt(it, 0L) }
+            // etcd refused it outright (no permission, say): it can't have landed, or still land
+            if (!e.isRetriableRpcFailure() && e.cause !is InterruptedException) throw e
+            val claim = UnresolvedClaim(id, head.value, attempt, head.modRevision)
+            reconcileClaim(claim, leaseId, marker)?.let { return ClaimAttempt(it, 0L) }
             throw e
           }
           // The consumer lease can die between reading its id and committing; the
@@ -472,14 +508,13 @@ class DistributedWorkQueue
   // After a claim transaction failed without an answer: the item, if the claim marker is
   // this attempt's (its unique value, under the lease it claimed with); else null. A marker
   // from another thread on this instance has the same clientId and lease but not the same
-  // value. When the re-read fails too, the claim may have committed and would hold its item
-  // under a live lease, so the sweeper releases it later (releaseUnresolvedClaims). An
-  // interrupted caller's flag is set aside for the re-read and restored afterward.
+  // value. Finding no marker proves nothing: a transaction that timed out may still be on its
+  // way, and would then hold its item under a live lease. That, or a re-read that fails too,
+  // leaves the claim for the sweeper to settle (releaseUnresolvedClaims). An interrupted
+  // caller's flag is set aside for the re-read and restored afterward.
   @Suppress("TooGenericExceptionCaught")
   private fun reconcileClaim(
-    id: String,
-    value: ByteSequence,
-    attempt: Int,
+    claim: UnresolvedClaim,
     leaseId: Long,
     claimMarker: String,
   ): WorkItem? {
@@ -487,32 +522,37 @@ class DistributedWorkQueue
     try {
       val marker =
         try {
-          client.getResponse("$claimsPath/$id", rpc = resilience.rpc).kvs.firstOrNull()
+          client.getResponse("$claimsPath/${claim.id}", rpc = resilience.rpc).kvs.firstOrNull()
         } catch (e: Exception) {
-          logger.debug(e) { "Couldn't re-read the claim on $id after an ambiguous commit" }
-          unresolvedClaims[claimMarker] = UnresolvedClaim(id, value, attempt)
+          logger.debug(e) { "Couldn't re-read the claim on ${claim.id} after an ambiguous commit" }
           null
         }
+      if (marker == null) unresolvedClaims[claimMarker] = claim
       val ours = marker != null && marker.value.asString == claimMarker && marker.lease == leaseId
-      return if (ours) WorkItem(id, value, attempt, marker.createRevision, claimMarker) else null
+      return if (ours) WorkItem(claim.id, claim.value, claim.attempt, marker.createRevision, claimMarker) else null
     } finally {
       if (interrupted) Thread.currentThread().interrupt()
     }
   }
 
-  // A claim attempt that got no answer and couldn't be re-read: it may hold its item
+  // A claim attempt that got no answer and isn't known to have failed: it may hold its item, or
+  // may yet come to. Its transaction was guarded on the item still being at [itemRevision].
   private class UnresolvedClaim(
     val id: String,
     val value: ByteSequence,
     val attempt: Int,
+    val itemRevision: Long,
   )
 
   // Puts back each unresolved claim that turns out to have committed, as unclaim() does:
-  // the item returns to the queue with that delivery given back. One that isn't there (it
-  // never committed, or was reclaimed) is forgotten. A failed read keeps it for the next sweep.
+  // the item returns to the queue with that delivery given back. One that didn't commit is
+  // forgotten once it no longer can, which is when the item has left the revision the claim was
+  // guarded on; until then it is kept for a later sweep, as it is when a read fails. The item
+  // is read first: a claim that took it since is then sure to show in the marker.
   private fun releaseUnresolvedClaims() {
     unresolvedClaims.forEach { (claimMarker, claim) ->
       val claimKey = "$claimsPath/${claim.id}"
+      val item = client.getResponse("$itemsPath/${claim.id}", rpc = resilience.rpc).kvs.firstOrNull()
       val marker = client.getResponse(claimKey, rpc = resilience.rpc).kvs.firstOrNull()
       if (marker != null && marker.value.asString == claimMarker) {
         client.transaction(resilience.rpc) {
@@ -522,6 +562,8 @@ class DistributedWorkQueue
           )
           Then(*givenBack(claim.id, claim.value, claim.attempt))
         }
+      } else if (item?.modRevision == claim.itemRevision) {
+        return@forEach
       }
       unresolvedClaims.remove(claimMarker, claim)
     }
@@ -552,7 +594,7 @@ class DistributedWorkQueue
     leaseAbandoned.load()?.let { cause ->
       throw EtcdRecipeRuntimeException("Consumer lease healing abandoned; $queuePath can't claim items", cause)
     }
-    return deadline == null || !deadline.hasPassedNow()
+    return !deadline.hasPassed()
   }
 
   // The consumer lease's current id, creating the lease (and sweeper) on first use. A
@@ -592,18 +634,19 @@ class DistributedWorkQueue
   // RPCs. (claimed/ is read before claims/: a claim made in between shows up as claimed, so
   // it is never mistaken for an orphan.)
   @Suppress("LoopWithTooManyJumpStatements")
-  private fun reclaimOrphans() {
-    val claimedIds = client.getChildrenKeys(claimedPath, rpc = resilience.rpc).map { it.substringAfterLast('/') }
+  private fun reclaimOrphans(deadline: ComparableTimeMark?) {
+    val claimedIds =
+      reading(deadline) { client.getChildrenKeys(claimedPath, rpc = it) }.map { it.substringAfterLast('/') }
     if (claimedIds.isEmpty()) return
-    val claimIds = client.getChildrenKeys(claimsPath, rpc = resilience.rpc).mapTo(HashSet()) {
-      it.substringAfterLast('/')
-    }
+    val claimIds =
+      reading(deadline) { client.getChildrenKeys(claimsPath, rpc = it) }.mapTo(HashSet()) { it.substringAfterLast('/') }
     for (id in claimedIds) {
       if (id in claimIds) continue // still claimed
 
-      val claimedKv = client.getResponse("$claimedPath/$id", rpc = resilience.rpc).kvs.firstOrNull() ?: continue
+      val claimedKv =
+        reading(deadline) { client.getResponse("$claimedPath/$id", rpc = it) }.kvs.firstOrNull() ?: continue
       val payload = claimedKv.value
-      val attempts = client.getValue("$attemptsPath/$id", 0, resilience.rpc)
+      val attempts = reading(deadline) { client.getValue("$attemptsPath/$id", 0, it) }
       val destination =
         if (attempts >= config.maxDeliveries) "$dlqPath/$id" else "$itemsPath/$id"
       if (attempts >= config.maxDeliveries) {
@@ -630,9 +673,9 @@ class DistributedWorkQueue
   private fun sweepSafely() {
     try {
       if (!closeCalled.load()) {
-        promoteMatured()
+        promoteMatured(null)
         // Orphans first: a release whose reads keep failing mustn't hold up reclaiming them
-        reclaimOrphans()
+        reclaimOrphans(null)
         releaseUnresolvedClaims()
       }
       sweepFailing.store(false)
@@ -652,9 +695,9 @@ class DistributedWorkQueue
   // interleave correctly with immediate items. The item key gets a fresh suffix and is
   // guarded as absent, so a promotion can never overwrite a queued item. CAS races
   // between promoting consumers pick one winner.
-  private fun promoteMatured() {
+  private fun promoteMatured(deadline: ComparableTimeMark?) {
     while (true) {
-      val head = client.getFirstChild(delayedPath, SortTarget.KEY, resilience.rpc).kvs.firstOrNull() ?: return
+      val head = delayedHead(deadline) ?: return
       val readyAt = readyMillisOf(head.key.asString.substringAfterLast('/'))
       if (readyAt == null) {
         deadLetterMalformedDelayed(head)
@@ -685,18 +728,24 @@ class DistributedWorkQueue
 
   // How long until the earliest delayed item matures, or null when none exist. A
   // malformed head is dead-lettered on the next promotion pass, so wake right away.
-  private fun delayedHeadRemaining(): Duration? =
-    client.getFirstChild(delayedPath, SortTarget.KEY, resilience.rpc).kvs.firstOrNull()?.let { head ->
+  private fun delayedHeadRemaining(deadline: ComparableTimeMark?): Duration? =
+    delayedHead(deadline)?.let { head ->
       val readyAt = readyMillisOf(head.key.asString.substringAfterLast('/'))
       if (readyAt == null) Duration.ZERO else (readyAt - System.currentTimeMillis()).coerceAtLeast(0L).milliseconds
     }
+
+  private fun delayedHead(deadline: ComparableTimeMark?): KeyValue? =
+    reading(deadline) { client.getFirstChild(delayedPath, SortTarget.KEY, it) }.kvs.firstOrNull()
+
+  private fun hasItems(deadline: ComparableTimeMark?): Boolean =
+    reading(deadline) { client.getFirstChild(itemsPath, SortTarget.KEY, it) }.kvs.isNotEmpty()
 
   private fun readyMillisOf(basename: String): Long? = basename.substringBefore('-').toLongOrNull()
 
   private fun newItemKey(
     parentPath: String,
     millis: Long,
-  ): String = keyFormat.format(parentPath, millis, randomId(ITEM_KEY_SUFFIX_LENGTH))
+  ): String = keyFormat.format(Locale.ROOT, parentPath, millis, randomId(ITEM_KEY_SUFFIX_LENGTH))
 
   // Parks until an item lands in items/ (or the deadline passes), on the resilient
   // watcher. Also wakes at least every sweepInterval so a parked consumer keeps
@@ -724,7 +773,7 @@ class DistributedWorkQueue
     sweepDueIn: Duration?,
   ) {
     val watchFailure = AtomicReference<Throwable?>(null)
-    val recoveryListener = itemWaiterRecoveryListener(latch, watchFailure)
+    val recoveryListener = itemWaiterRecoveryListener(latch, deadline, watchFailure)
 
     withRecipeLoggingContext {
       client.withWatcher(
@@ -744,13 +793,11 @@ class DistributedWorkQueue
         },
       ) {
         // Pre-live gap poll: an item may have landed before the watch went live
-        if (latch.count > 0 && client.getFirstChild(itemsPath, SortTarget.KEY, resilience.rpc).kvs.isNotEmpty()) {
-          latch.countDown()
-        }
+        if (latch.count > 0 && hasItems(deadline)) latch.countDown()
         // Wake when the deadline passes, the sweep interval elapses, the earliest delayed
         // item matures, or a skipped empty-queue sweep is due — whichever comes first.
         var cap = config.sweepInterval
-        delayedHeadRemaining()?.let { cap = minOf(cap, it) }
+        delayedHeadRemaining(deadline)?.let { cap = minOf(cap, it) }
         sweepDueIn?.let { cap = minOf(cap, it.coerceAtLeast(MIN_SWEEP_WAIT)) }
         val wait =
           if (deadline == null) cap else minOf(cap, -deadline.elapsedNow())
@@ -769,6 +816,7 @@ class DistributedWorkQueue
   // an abandoned recovery unparks the waiter with the failure recorded.
   private fun itemWaiterRecoveryListener(
     latch: CountDownLatch,
+    deadline: ComparableTimeMark?,
     watchFailure: AtomicReference<Throwable?>,
   ): WatchRecoveryListener =
     WatchRecoveryListener { event ->
@@ -776,9 +824,8 @@ class DistributedWorkQueue
         reportRecoveryEvent(event)
         when (event) {
           is WatchRecoveryEvent.Resubscribed, is WatchRecoveryEvent.Resynced -> {
-            if (client.getFirstChild(itemsPath, SortTarget.KEY, resilience.rpc).kvs.isNotEmpty()) {
-              latch.countDown()
-            }
+            // Not repeated if it fails: a parked receive looks again within a sweepInterval
+            if (hasItems(deadline)) latch.countDown()
           }
 
           is WatchRecoveryEvent.Failed -> {
