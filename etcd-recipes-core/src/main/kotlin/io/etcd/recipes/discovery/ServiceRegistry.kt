@@ -21,6 +21,7 @@ package io.etcd.recipes.discovery
 import com.google.common.collect.Maps.newConcurrentMap
 import com.pambrose.common.delegate.AtomicDelegates.nonNullableReference
 import io.etcd.jetcd.Client
+import io.etcd.recipes.common.ConnectionState
 import io.etcd.recipes.common.EstablishDeclinedException
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeException
@@ -48,6 +49,9 @@ import kotlin.time.Duration.Companion.seconds
  * Write-side of service discovery: register, update, unregister service instances.
  * Keeps responsibilities separate from the read-side (queries, caches, providers)
  * exposed by [ServiceDiscovery] — letting callers depend only on what they use.
+ *
+ * A registration whose lease can't be healed leaves [connectionState] at LOST until it is
+ * registered again or unregistered.
  */
 class ServiceRegistry
 @JvmOverloads
@@ -60,6 +64,9 @@ constructor(
   private val namesPath = servicePath.appendToPath("/names")
   private val serviceContextMap: ConcurrentMap<String, ServiceInstanceContext> = newConcurrentMap()
   private val leaseListeners = CopyOnWriteArrayList<LeaseListener>()
+
+  // Serializes the lease events' effect on this registry's health with retiring a registration
+  private val healthLock = Any()
 
   /** Registers a listener for lease lifecycle events (expiry, healing, failure). */
   fun addLeaseListener(listener: LeaseListener) {
@@ -87,6 +94,10 @@ constructor(
     @Volatile
     var currentJson: String = service.toJson()
     var healer: SelfHealingKeepAlive by nonNullableReference()
+
+    // Guarded by healthLock: how its lease is doing, and whether it was replaced or unregistered
+    var lastLeaseEvent: LeaseEvent? = null
+    var isRetired = false
 
     override fun close() {
       // Closing the healer stops any healing and revokes the current lease, so the
@@ -117,7 +128,7 @@ constructor(
         client.selfHealingKeepAlive(
           leaseTtlSecs.seconds,
           resilience.lease,
-          leaseListener = { event -> onLeaseEvent(instancePath, event) },
+          leaseListener = { event -> onLeaseEvent(context, event) },
           rpc = resilience.rpc,
         ) { lease ->
           client.transaction(resilience.rpc) {
@@ -143,6 +154,7 @@ constructor(
     // the old context: close its healer so its keep-alive stops, but not the whole
     // context, whose delete would remove the fresh registration's key.
     serviceContextMap.put(service.id, context)?.let { replaced ->
+      retire(replaced)
       runCatching { replaced.healer.close() }.onFailure { e -> recordException(e) }
     }
   }
@@ -163,15 +175,36 @@ constructor(
     context.currentJson = service.toJson()
   }
 
+  // [context] was replaced or unregistered: its lease no longer counts toward this registry's
+  // health, which may have been LOST on its account alone.
+  private fun retire(context: ServiceInstanceContext) {
+    synchronized(healthLock) {
+      context.isRetired = true
+      val remaining = serviceContextMap.values.mapNotNull { it.lastLeaseEvent }
+      if (closeCalled.load() || remaining.any { it is LeaseEvent.Failed }) return
+      reportStreamRetired(
+        when {
+          remaining.any { it is LeaseEvent.Expired } -> ConnectionState.LOST
+          remaining.any { it is LeaseEvent.Suspended } -> ConnectionState.SUSPENDED
+          else -> ConnectionState.RECONNECTED
+        },
+      )
+    }
+  }
+
   // Record lease trouble on the exceptions list the way the old keep-alive error
   // callback did, drive connection state, and forward to user listeners.
   @Suppress("TooGenericExceptionCaught")
   private fun onLeaseEvent(
-    instancePath: String,
+    context: ServiceInstanceContext,
     event: LeaseEvent,
   ) {
+    val instancePath = context.instancePath
     withRecipeLoggingContext {
-      reportLeaseEvent(event)
+      synchronized(healthLock) {
+        context.lastLeaseEvent = event
+        if (!context.isRetired) reportLeaseEvent(event)
+      }
       when (event) {
         is LeaseEvent.Suspended -> {
           recordException(event.cause)
@@ -215,9 +248,10 @@ constructor(
   }
 
   private fun internalUnregisterService(service: ServiceInstance): Boolean {
-    val context = serviceContextMap.remove(service.id)
-    context?.close()
-    return context != null
+    val context = serviceContextMap.remove(service.id) ?: return false
+    retire(context)
+    context.close()
+    return true
   }
 
   @Synchronized

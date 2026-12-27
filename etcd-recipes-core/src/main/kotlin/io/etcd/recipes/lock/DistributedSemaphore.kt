@@ -33,11 +33,14 @@ import io.etcd.recipes.common.getChildCount
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.getValue
+import io.etcd.recipes.common.hasPassed
+import io.etcd.recipes.common.pauseWithin
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
+import io.etcd.recipes.common.untilDeadline
+import io.etcd.recipes.common.within
 import io.github.oshai.kotlinlogging.KotlinLogging
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -84,8 +87,9 @@ class SemaphorePermitMismatchException(
  * fresh permit). A release gives up a permit the calling thread acquired first (see
  * [release]). A permit whose lease expires is lost **cooperatively**: capacity frees
  * server-side, listeners fire, connection state reports LOST, and the acquiring
- * thread's matching [release] returns false (interruption of the acquiring thread is
- * opt-in via `interruptOnPermitLoss`).
+ * thread's matching [release] returns false (interruption of the acquiring thread, until
+ * it releases, is opt-in via `interruptOnPermitLoss`). Release a lost permit too: every
+ * successful acquire needs exactly one [release].
  *
  * Waiters watch the holders prefix for any DELETE and re-evaluate their rank —
  * rank admission has no single predecessor key, so a prefix watch is the only
@@ -130,9 +134,9 @@ constructor(
   private val holds = ConcurrentLinkedDeque<PermitData>()
 
   // Permits lost (lease expired, or released by close()) that a release() hasn't consumed
-  // yet, per acquiring thread, so a release consumes its own lost permit rather than giving
-  // up another thread's live one.
-  private val lostPermits = ConcurrentHashMap<Thread, Int>()
+  // yet, so a release consumes a lost permit rather than giving up someone else's live one.
+  // Also the monitor for changes to holds.
+  private val lostPermits = LostHolds()
   private val lostListeners = CopyOnWriteArrayList<PermitLostListener>()
   private val attempts = CopyOnWriteArrayList<Attempt>()
   private val permitsValidated = AtomicBoolean(false)
@@ -172,24 +176,31 @@ constructor(
 
   /**
    * Releases a permit, choosing in this order: a live permit the calling thread acquired;
-   * else one it acquired that was lost (lease expired, or released by close()), and then
-   * returns false; else, for an acquire and release on different threads, any live permit,
-   * then any lost one. So a thread whose permit was lost never gives up another thread's
-   * live permit. Throws [IllegalStateException] when this instance holds nothing at all.
+   * else one it acquired that was lost (lease expired, or released by close()); else, for an
+   * acquire and release on different threads, any lost one; else any live one. Consuming a
+   * lost permit returns false. So a release never gives up another holder's live permit
+   * while a lost one is still to be accounted for, provided every successful acquire is
+   * matched by one release, lost or not. Throws [IllegalStateException] when this instance
+   * holds nothing at all.
    */
   fun release(): Boolean = release(Thread.currentThread())
 
   // [release] on behalf of [owner], the thread that acquired the permit (withPermit acquires
   // on one thread and releases on another).
-  @Suppress("ReturnCount")
   internal fun release(owner: Thread): Boolean {
-    holds.firstOrNull { it.owner === owner }?.let { data ->
-      if (holds.remove(data)) return releaseHold(data)
-    }
-    if (takeLostPermit(owner)) return false
-    holds.pollFirst()?.let { return releaseHold(it) }
-    if (lostPermits.keys.any { takeLostPermit(it) }) return false
-    throw IllegalStateException("No permit is held on $semaphorePath by this instance")
+    val released =
+      lostPermits.atomically {
+        val own = holds.firstOrNull { it.owner === owner }
+        if (own == null && (lostPermits.consume(owner) || lostPermits.consumeAny())) {
+          logger.debug { "release() on $semaphorePath after the permit was lost or released by close()" }
+          return false
+        }
+        val permit = own ?: holds.peekFirst()
+        checkNotNull(permit) { "No permit is held on $semaphorePath by this instance" }
+        holds.remove(permit)
+        permit
+      }
+    return releaseHold(released)
   }
 
   private fun releaseHold(data: PermitData): Boolean {
@@ -198,18 +209,10 @@ constructor(
     return true
   }
 
-  private fun takeLostPermit(owner: Thread): Boolean {
-    var taken = false
-    lostPermits.computeIfPresent(owner) { _, count ->
-      taken = true
-      if (count > 1) count - 1 else null
-    }
-    if (taken) logger.debug { "release() on $semaphorePath after the permit was lost or released by close()" }
-    return taken
-  }
-
-  private fun recordLostPermit(owner: Thread) {
-    lostPermits.merge(owner, 1, Int::plus)
+  // Takes back a permit that was published but never handed to its thread, along with the
+  // loss close() recorded if it drained the permit first.
+  private fun withdrawPermit(data: PermitData) {
+    lostPermits.atomically { if (!holds.remove(data)) lostPermits.forget(data) }
   }
 
   /** Whether a live permit acquired on [owner] is still held (not released or lost). */
@@ -228,7 +231,7 @@ constructor(
   /** [availablePermits] under [rpc], such as the single short attempt of [RpcResilience.PROBE] for a gauge. */
   fun availablePermits(rpc: RpcResilience): Int {
     checkCloseNotCalled()
-    validatePermits(rpc)
+    checkPermits(canonicalPermits(rpc))
     val entries = client.getChildCount(holdersPath, rpc).toInt()
     return (permits - entries).coerceAtLeast(0)
   }
@@ -241,10 +244,11 @@ constructor(
     lostListeners -= listener
   }
 
-  // CAS-create the canonical count, or verify it matches; once per instance.
-  // The ctor stays RPC-free like every recipe, so this runs lazily on first use.
-  private fun validatePermits(rpc: RpcResilience = resilience.rpc) {
-    if (permitsValidated.load()) return
+  // The permit count etcd has for this path, created from [permits] when there is none; asked
+  // for until a [checkPermits] has passed. The ctor stays RPC-free like every recipe, so this
+  // runs lazily on first use.
+  private fun canonicalPermits(rpc: RpcResilience): Int {
+    if (permitsValidated.load()) return permits
     var canonical = -1
     while (canonical == -1) {
       // -1 = key deleted between the failed CAS and the read; CAS again
@@ -255,6 +259,10 @@ constructor(
         }
       canonical = if (txn.isSucceeded) permits else client.getValue(permitsKey, -1, rpc)
     }
+    return canonical
+  }
+
+  private fun checkPermits(canonical: Int) {
     if (canonical != permits) {
       throw SemaphorePermitMismatchException(semaphorePath, permits, canonical)
     }
@@ -271,7 +279,7 @@ constructor(
   )
   private fun acquireInternal(deadline: ComparableTimeMark?): Boolean {
     checkCloseNotCalled()
-    validatePermits()
+    checkPermits(untilDeadline(deadline) { canonicalPermits(resilience.rpc.within(deadline)) } ?: return false)
     val me = Thread.currentThread()
 
     outer@ while (true) {
@@ -283,22 +291,20 @@ constructor(
       val entryKey = "$holdersPath/$clientId:${randomId(TOKEN_LENGTH)}"
       val attempt = Attempt(me, entryKey)
       val lease =
-        try {
+        untilDeadline(deadline) {
           AcquisitionLease(
             client,
             leaseTtlSecs,
-            bounded.rpc,
+            resilience.rpc,
             onTransient = { leaseId, e ->
               recordException(e)
               reportLeaseEvent(LeaseEvent.Suspended(leaseId, e))
             },
             onResumed = { leaseId -> reportLeaseEvent(LeaseEvent.Restored(leaseId, leaseId)) },
             onFatal = { cause -> onEntryFatal(attempt, cause) },
+            grantRpc = bounded.rpc,
           )
-        } catch (e: EtcdRecipeRuntimeException) {
-          if (deadline.hasPassed()) return false // time ran out during the grant
-          throw e
-        }
+        } ?: return false // time ran out during the grant
       attempts += attempt
       var acquired = false
       try {
@@ -341,16 +347,14 @@ constructor(
             holds.addFirst(data)
             if (attempt.phase.compareAndSet(Phase.WAITING, Phase.HOLDING)) {
               if (closeCalled.load()) {
-                // close() landed in the admission window: don't hand out a permit on a closed
-                // semaphore. If close() already drained this hold, undo the lost permit it recorded.
-                if (!holds.remove(data))
-                  lostPermits.computeIfPresent(me) { _, count -> if (count > 1) count - 1 else null }
+                // close() landed in the admission window: don't hand out a permit on a closed semaphore
+                withdrawPermit(data)
                 abortedByClose()
               }
               acquired = true
               return true
             }
-            holds.remove(data)
+            withdrawPermit(data)
             pauseWithin(LEASE_HEAL_PAUSE_MS.milliseconds, deadline)
             continue@outer
           }
@@ -444,8 +448,10 @@ constructor(
   ) {
     withRecipeLoggingContext {
       val data = attempt.holdData ?: return
-      if (!holds.remove(data)) return // already released, or close() took it
-      recordLostPermit(data.owner)
+      lostPermits.atomically {
+        if (!holds.remove(data)) return // already released, or close() took it
+        lostPermits.record(data.owner, data)
+      }
       logger.warn(cause) { "Permit on $semaphorePath lost by $clientId (lease expired)" }
       recordException(cause ?: EtcdRecipeRuntimeException("Permit lease for $semaphorePath expired; permit lost"))
       reportLeaseEvent(LeaseEvent.Expired(data.lease.leaseId, cause))
@@ -459,7 +465,7 @@ constructor(
             recordException(e)
           }
         }
-        if (interruptOnPermitLoss) attempt.owner.interrupt()
+        if (interruptOnPermitLoss) lostPermits.interruptOwnerOf(data)
       }
       data.lease.closeWithoutRevoke() // lease already gone; no RPC on this thread
     }
@@ -474,8 +480,10 @@ constructor(
       }
     }
     while (true) {
-      val data = holds.pollFirst() ?: break
-      recordLostPermit(data.owner)
+      val data =
+        lostPermits.atomically {
+          holds.pollFirst()?.also { lostPermits.record(it.owner, it) }
+        } ?: break
       data.lease.close()
     }
     lostListeners.clear()

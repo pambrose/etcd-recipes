@@ -51,10 +51,12 @@ import io.etcd.recipes.common.isKeyPresent
 import io.etcd.recipes.common.isLeaseNotFound
 import io.etcd.recipes.common.leaseGrant
 import io.etcd.recipes.common.leaseRevoke
+import io.etcd.recipes.common.mayHaveLostEvents
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.selfHealingKeepAlive
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
+import io.etcd.recipes.common.until
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.withWatcher
 import io.etcd.recipes.election.LeaderSelector.Companion.defaultClientId
@@ -168,6 +170,10 @@ constructor(
   private val startCallAllowed = AtomicBoolean(true)
   private val leaderPath = ElectionPaths.leaderKey(electionPath)
 
+  // For the candidacy's reads and lease grants, which close() would otherwise wait for: it makes
+  // no retry once the selector is finishing.
+  private val candidacyRpc = resilience.rpc.until { leadershipComplete.get() }
+
   // Wakes the candidacy loop to run for leader: the leader key was deleted, a watch recovery
   // may have missed that, or the selector is finishing. The watch only ever signals here, so
   // no election attempt or term runs on the watch dispatcher.
@@ -178,6 +184,12 @@ constructor(
   private val leadershipThreadRef = AtomicReference<Thread?>(null)
   private val leadershipLeaseId = AtomicLong(-1L)
   private val leaseLostDuringLeadership = AtomicBoolean(false)
+
+  // Whether a step-down may interrupt the leadership thread: only while takeLeadership runs.
+  // Past that the thread is in the term's cleanup, which an interrupt would disrupt.
+  private val interruptLock = Any()
+  private var interruptible = false // guarded by interruptLock
+  private var interruptedByStepDown = false // likewise
 
   init {
     require(electionPath.isNotEmpty()) { "Election path cannot be empty" }
@@ -254,6 +266,11 @@ constructor(
   // and can be started again.
   private fun abortStart(helpers: List<Thread>) {
     markLeadershipComplete()
+    helpers.forEach { helper ->
+      // One that is still busy is stuck in an RPC that etcd isn't answering
+      Uninterruptibles.joinUninterruptibly(helper, ABORT_GRACE_MILLIS, TimeUnit.MILLISECONDS)
+      helper.interrupt()
+    }
     awaitHelpers(helpers)
     synchronized(startCallLock) {
       startCallAllowed.store(true)
@@ -261,9 +278,9 @@ constructor(
     }
   }
 
-  // Uninterruptibly (the interrupt flag is restored afterwards): a step-down's interrupt can land
-  // as late as this, and cutting the wait short would skip the startThreadComplete that follows
-  // it, which close() waits for without a limit.
+  // Uninterruptibly (the interrupt flag is restored afterwards): an interrupt that reached this
+  // thread during the term's cleanup (from a listener, say) would cut the wait short and skip the
+  // startThreadComplete that follows it, which close() waits for without a limit.
   private fun awaitHelpers(helpers: List<Thread>) {
     helpers.forEach { Uninterruptibles.joinUninterruptibly(it, HELPER_JOIN_MILLIS, TimeUnit.MILLISECONDS) }
   }
@@ -276,7 +293,7 @@ constructor(
   private fun runLeaderWatch(watchReady: CompletableFuture<Unit>) {
     withRecipeLoggingContext {
       try {
-        val anchor = client.getResponse(leaderPath, rpc = resilience.rpc).header.revision + 1
+        val anchor = client.getResponse(leaderPath, rpc = candidacyRpc).header.revision + 1
         val recoveryListener =
           WatchRecoveryListener { event ->
             withRecipeLoggingContext {
@@ -462,6 +479,9 @@ constructor(
   @Throws(InterruptedException::class)
   fun waitUntilFinished(timeout: Duration): Boolean = leadershipComplete.waitUntilTrueWithInterruption(timeout)
 
+  /** Tells this selector to finish, as [close] does, without waiting for it. */
+  internal fun requestFinish() = markLeadershipComplete()
+
   private fun markLeadershipComplete() {
     terminateWatch.set(true)
     terminateKeepAlive.set(true)
@@ -490,7 +510,7 @@ constructor(
     // Wait until key goes away when previous keep alive finishes
     val attemptCount = leaseTtlSecs * 2
     for (i in 0 until attemptCount) {
-      if (!client.isKeyPresent(path, resilience.rpc)) {
+      if (!client.isKeyPresent(path, candidacyRpc)) {
         break
       }
 
@@ -540,13 +560,13 @@ constructor(
   // committed, and revoking the lease removes the key it would have written.
   private fun claimLeadership(): LeaseGrantResponse? =
     // Someone leads: wait for the deletion rather than spend a lease grant on a CAS that can't win
-    if (client.isKeyPresent(leaderPath, resilience.rpc)) null else casForLeadership()
+    if (client.isKeyPresent(leaderPath, candidacyRpc) || leadershipComplete.get()) null else casForLeadership()
 
   @Suppress("TooGenericExceptionCaught")
   private fun casForLeadership(): LeaseGrantResponse? {
     // Create unique token to avoid collision from clients with same id
     val uniqueToken = ElectionPaths.leaderToken(clientId)
-    val granted = client.leaseGrant(leaseTtlSecs.seconds, resilience.rpc)
+    val granted = client.leaseGrant(leaseTtlSecs.seconds, candidacyRpc)
     val won =
       try {
         client.transaction(resilience.rpc) {
@@ -579,6 +599,8 @@ constructor(
     leadershipThreadRef.store(Thread.currentThread())
     leadershipLeaseId.store(lease.id)
     leaseLostDuringLeadership.store(false)
+    // Before the keep-alive starts, so an immediate step-down interrupts takeLeadership too
+    allowInterrupt()
     val registration = client.leaseClient.keepAlive(lease.id, leadershipKeepAliveObserver(lease.id))
     try {
       var takeLeadershipError: Throwable? = null
@@ -587,9 +609,8 @@ constructor(
       } catch (e: Throwable) {
         if (!leaseLostDuringLeadership.load()) takeLeadershipError = e
       }
-      // Clear a step-down interrupt that may have landed after (or instead of)
-      // unblocking takeLeadership, so cleanup below is not disrupted by it.
-      if (leaseLostDuringLeadership.load()) Thread.interrupted()
+      // From here on a step-down can't interrupt the cleanup below
+      disallowInterrupt()
 
       // Leadership is over (relinquished or stepped down): always notify, even when
       // takeLeadership threw, so the listener can release its resources. (Pre-0.12
@@ -612,6 +633,29 @@ constructor(
       leadershipThreadRef.store(null)
       electedLeader.store(false)
       markLeadershipComplete()
+    }
+  }
+
+  private fun allowInterrupt() {
+    synchronized(interruptLock) {
+      interruptible = true
+      interruptedByStepDown = false
+    }
+  }
+
+  // Also clears a step-down's interrupt that takeLeadership returned without consuming
+  private fun disallowInterrupt() {
+    synchronized(interruptLock) {
+      interruptible = false
+      if (interruptedByStepDown) Thread.interrupted()
+    }
+  }
+
+  private fun interruptTerm() {
+    synchronized(interruptLock) {
+      if (!interruptible) return
+      interruptedByStepDown = true
+      leadershipThreadRef.load()?.interrupt()
     }
   }
 
@@ -655,9 +699,9 @@ constructor(
     reportLeaseEvent(LeaseEvent.Expired(leadershipLeaseId.load(), cause))
 
     // Release monitor-parked holders first; then interrupt for user code parked
-    // elsewhere (sleep/IO). waitUntilFinished callers wake without an interrupt.
+    // elsewhere (sleep/IO), unless takeLeadership has returned meanwhile.
     leadershipComplete.set(true)
-    if (interruptOnLeaseLoss) leadershipThreadRef.load()?.interrupt()
+    if (interruptOnLeaseLoss) interruptTerm()
   }
 
   companion object {
@@ -665,6 +709,9 @@ constructor(
 
     // How long a finishing candidacy waits for its watch and participation threads to end
     private const val HELPER_JOIN_MILLIS = 10_000L
+
+    // How long a failed start() lets them end by themselves, releasing what they hold
+    private const val ABORT_GRACE_MILLIS = 1_000L
 
     internal fun defaultClientId() = defaultClientId(LeaderSelector::class.simpleName!!)
 
@@ -707,8 +754,7 @@ constructor(
             is WatchRecoveryEvent.Resynced,
             is WatchRecoveryEvent.Resubscribed,
             -> {
-              val gapPossible = event !is WatchRecoveryEvent.Resubscribed || event.resumeRevision == 0L
-              if (gapPossible) {
+              if (event.mayHaveLostEvents()) {
                 val leader = client.currentLeaderId(electionPath)
                 if (leader != null) listener.takeLeadership(leader) else listener.relinquishLeadership()
               }

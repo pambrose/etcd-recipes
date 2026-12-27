@@ -32,6 +32,8 @@ import java.io.Closeable
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
 
+private val logger = KotlinLogging.logger {}
+
 /**
  * The lease behind one lock/permit acquisition: granted eagerly, kept alive from
  * the moment of grant (a queued waiter's lease must stay renewed — etcd aborts a
@@ -50,9 +52,10 @@ import kotlin.time.Duration.Companion.seconds
  * future cancellation is best-effort only). [closeWithoutRevoke] is for the
  * already-lost path, where the lease is gone and callbacks run on jetcd's
  * threads (no blocking revoke RPC there).
+ *
+ * [grantRpc] is the budget for the grant alone: an acquisition's deadline bounds that, but not
+ * the release of a hold it won, which gets all of [rpc] however long ago that deadline was.
  */
-private val logger = KotlinLogging.logger {}
-
 internal class AcquisitionLease(
   private val client: Client,
   ttlSecs: Long,
@@ -60,8 +63,9 @@ internal class AcquisitionLease(
   onTransient: (leaseId: Long, Throwable) -> Unit,
   onResumed: (leaseId: Long) -> Unit,
   onFatal: (Throwable?) -> Unit,
+  grantRpc: RpcResilience = rpc,
 ) : Closeable {
-  private val lease = client.leaseGrant(ttlSecs.seconds, rpc)
+  private val lease = client.leaseGrant(ttlSecs.seconds, grantRpc)
   private val closed = AtomicBoolean(false)
 
   // Set by a transient stream error, cleared (with onResumed) by the next renewal

@@ -21,15 +21,12 @@ package io.etcd.recipes.common
 
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.Watch
-import io.etcd.jetcd.common.exception.ClosedClientException
 import io.etcd.jetcd.common.exception.CompactedException
 import io.etcd.jetcd.options.WatchOption
 import io.etcd.jetcd.watch.WatchEvent
 import io.etcd.jetcd.watch.WatchEvent.EventType
 import io.etcd.jetcd.watch.WatchResponse
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.grpc.Status
-import io.grpc.StatusRuntimeException
 import org.slf4j.MDC
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -330,7 +327,7 @@ private class ResilientWatcher(
       logger.info { "Watch on $keyName re-established (attempt $attempt, resume revision $resumeRevision)" }
     } catch (e: Throwable) {
       lastCause = e
-      if (isClientClosed(e)) {
+      if (e.isClientClosed()) {
         // Retrying can't help: the client is gone. End recovery rather than retry forever.
         logger.warn(e) { "Abandoning watch on $keyName: its client is closed" }
         emit(WatchRecoveryEvent.Failed(keyName, e))
@@ -341,14 +338,10 @@ private class ResilientWatcher(
     }
   }
 
-  private fun isClientClosed(cause: Throwable): Boolean =
-    generateSequence(cause) { it.cause.takeIf { c -> c !== it } }
-      .any { it is ClosedClientException || (it is StatusRuntimeException && it.status.code == Status.Code.CANCELLED) }
-
   private fun compactedRevisionOf(cause: Throwable?): Long? =
-    generateSequence(cause) { it.cause.takeIf { c -> c !== it } }
-      .filterIsInstance<CompactedException>()
-      .firstOrNull()
+    cause?.causeChain()
+      ?.filterIsInstance<CompactedException>()
+      ?.firstOrNull()
       ?.compactedRevision
 
   private fun emit(event: WatchRecoveryEvent) {

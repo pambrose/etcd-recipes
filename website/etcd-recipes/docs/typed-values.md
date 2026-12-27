@@ -129,6 +129,12 @@ start. So its connector API sits directly on the instance, with no `untyped` hop
 
 If you find yourself reaching for `.untyped` on a `NodeCache`, that is why it isn't there.
 
+## Typed queues
+
+A take from a typed queue removes the item, then decodes it. A value the codec can't decode
+throws an `UndecodableItemException` that carries the item's `key` and raw `value`. See
+[Queues](recipes/queues.md#an-item-that-doesnt-decode).
+
 ## Typed caches
 
 `TypedPathChildrenCache<T>` decodes every child value, so `currentData` yields
@@ -145,7 +151,9 @@ If you find yourself reaching for `.untyped` on a `NodeCache`, that is why it is
     malformed. But a decode failure on an incoming *event* cannot be thrown at anyone —
     it happens on the watch dispatcher. Those are recorded on `untyped.exceptions` (on
     `exceptions` for `NodeCache`) and the event is skipped, so a single bad write does not
-    kill the cache. Check the exception sink; do not assume silence means health.
+    kill the cache. The exception is a `CHILD_REMOVED` event: the child is gone whatever its
+    last value was, so listeners still get it, with null `data`. Check the exception sink; do
+    not assume silence means health.
 
 ## Typed transient key/values
 

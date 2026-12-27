@@ -116,7 +116,11 @@ Three things happen on loss:
 
 - every registered `LockLostListener` fires,
 - `connectionState` moves to `LOST`,
-- the eventual `unlock()` returns `false` rather than throwing.
+- the eventual `unlock()` returns `false` rather than throwing, once for each `lock()` of the
+  lost hold.
+
+So keep `unlock()` in a `finally` and call it once per successful acquisition, lost or not.
+Taking the lock again before then is safe: each loss is remembered until its own `unlock()`.
 
 Listeners run on the lock's notifier thread, never on jetcd's lease callback thread, so a
 listener may block or make an RPC; it delays only the lock's later notifications. A loss
@@ -300,7 +304,11 @@ Permit loss mirrors lock loss — a `PermitLostListener` on the notifier thread,
 `interruptOnPermitLoss`. A `release()` gives up a live permit the calling thread acquired,
 else the one it lost (returning `false`), so a thread whose permit was lost never gives up
 another thread's live permit. Only when the releasing thread acquired nothing does it fall
-back to any of the instance's permits.
+back to any of the instance's permits, and then to a lost one before a live one.
+
+That bookkeeping relies on one `release()` for every successful acquire, including one whose
+permit was lost since. A lost permit nobody releases makes a later `release()` from another
+thread return `false` and leave its own permit held.
 
 `close()` aborts acquisitions in flight: one that `close()` lands on throws rather than
 acquiring on a closed recipe. That holds for locks too.

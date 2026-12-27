@@ -269,8 +269,8 @@ Each acquisition owns a lease that is renewed through the wait and the hold. If
 a holder is partitioned longer than the TTL, etcd grants the lock to the next
 waiter and the dispossessed holder observes it **cooperatively**:
 `isHeldByCurrentThread` turns false, its `LockLostListener` fires, connection
-state reports `LOST`, and `unlock()` returns false (interruption is opt-in via
-`interruptOnLockLoss`). The lock is deliberately never auto-reclaimed.
+state reports `LOST`, and `unlock()`, still owed once per `lock()`, returns false
+(interruption is opt-in via `interruptOnLockLoss`). The lock is deliberately never auto-reclaimed.
 
 Because a holder learns of a loss only after etcd has granted the lock to the next
 waiter, every hold carries a **fencing token** (`fencingToken`): a number etcd assigned
@@ -369,7 +369,8 @@ order, without blocking immediate items. Maturity rides on client clocks —
 producer/consumer skew shifts delivery by the skew.
 
 For fire-and-forget delivery the plain queues also gained bounded consumption:
-`tryDequeue()` (non-blocking), `poll(timeout)`, and atomic `enqueueAll(values)`.
+`tryDequeue()` (non-blocking), `poll(timeout)`, and atomic `enqueueAll(values)` (up to
+etcd's 128 operations per transaction by default).
 
 ## Connection resilience
 
@@ -448,8 +449,9 @@ selector.addConnectionStateListener { new, prev ->
 
 `LOST` means a lease expired or recovery was abandoned — ownership may have been
 lost during the outage (a leader, for example, has already stepped down by then). A
-`LOST` from a stream that's gone for good sticks until the recipe restarts, so a later
-`RECONNECTED` from another stream can't hide it. Listeners run on the recipe's own
+`LOST` from a stream that's gone for good sticks until the recipe restarts (or, for a service
+registration, until it's registered again or unregistered), so a later `RECONNECTED` from
+another stream can't hide it. Listeners run on the recipe's own
 notifier thread, one at a time and in the order the changes happened, never on jetcd's
 event loop.
 

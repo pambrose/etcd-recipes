@@ -64,6 +64,8 @@ class BarrierWithCountWatchRecoveryTests : StringSpec() {
    */
   private class CountBarrierMocks(
     private val readyPresentProbes: Int,
+    /** The read of the ready key (by number, from 1) that fails. */
+    private val failedReadyProbe: Int = -1,
   ) {
     val listeners = CopyOnWriteArrayList<Watch.Listener>()
     val options = CopyOnWriteArrayList<WatchOption>()
@@ -88,8 +90,10 @@ class BarrierWithCountWatchRecoveryTests : StringSpec() {
               }
             }
             every { get(any<ByteSequence>(), any()) } answers {
-              val present = firstArg<ByteSequence>().asString == READY_KEY &&
-                readyProbes.incrementAndFetch() <= readyPresentProbes
+              val probe = if (firstArg<ByteSequence>().asString == READY_KEY) readyProbes.incrementAndFetch() else 0
+              if (probe == failedReadyProbe)
+                return@answers CompletableFuture.failedFuture<GetResponse>(IllegalStateException("etcd unavailable"))
+              val present = probe in 1..readyPresentProbes
               val round = if (present) [mockk<KeyValue> { every { createRevision } returns ROUND }] else emptyList()
               CompletableFuture.completedFuture(
                 mockk<GetResponse> {
@@ -172,6 +176,20 @@ class BarrierWithCountWatchRecoveryTests : StringSpec() {
 
         pollUntil(10.seconds) { released.load() != null || error.load() != null } shouldBe true
         error.load() shouldBe null
+        released.load() shouldBe true
+        waiter.join(5_000)
+      }
+    }
+
+    "counted waiter releases although the first re-probe after a recovery fails" {
+      // Ready-key reads: 2 find the round, #3 (the recovery recheck) fails, then it's gone.
+      val mocks = CountBarrierMocks(readyPresentProbes = 2, failedReadyProbe = 3)
+      val released = AtomicReference<Boolean?>(null)
+      DistributedBarrierWithCount(mocks.client, "/barrier/count", memberCount = 2).use { barrier ->
+        val waiter = thread(isDaemon = true) { released.store(barrier.waitOnBarrier(1.minutes)) }
+        pollUntil(5.seconds) { mocks.listeners.size == 1 } shouldBe true
+        mocks.listeners.first().die()
+        pollUntil(10.seconds) { released.load() != null } shouldBe true
         released.load() shouldBe true
         waiter.join(5_000)
       }

@@ -19,6 +19,7 @@
 package io.etcd.recipes.cache
 
 import com.google.common.collect.Maps.newConcurrentMap
+import com.pambrose.common.concurrent.BooleanMonitor
 import com.pambrose.common.time.timeUnitToDuration
 import com.pambrose.common.util.ensureSuffix
 import io.etcd.jetcd.ByteSequence
@@ -94,9 +95,25 @@ class PathChildrenCache
   private val applyLock = Any()
   private var lastAppliedRevision = 0L // guarded by applyLock
 
-  // Why a primed start failed to load; surfaced by waitOnStartComplete() and start().
+  // One start(): what waitOnStartComplete() waits for. Each has its own, since a start that
+  // failed can be followed by another, which a waiter of the first must not mistake for it.
+  private class StartAttempt(
+    val isPrimed: Boolean,
+  ) {
+    val complete = BooleanMonitor(false)
+
+    // Set before [complete]
+    @Volatile
+    var failure: Throwable? = null
+
+    fun fail(cause: Throwable) {
+      failure = cause
+      complete.set(true)
+    }
+  }
+
   @Volatile
-  private var startFailure: Throwable? = null
+  private var startAttempt: StartAttempt? = null // written under the monitor
 
   // The primed start's worker thread while it runs, so a close() from an INITIALIZED
   // listener (which runs on it) doesn't wait on itself.
@@ -108,7 +125,7 @@ class PathChildrenCache
   enum class StartMode {
     /**
      * cache will _not_ be primed. i.e. it will start empty and you will receive
-     * events for all nodes added, etc.
+     * events for all nodes added, etc., from the moment start() is called.
      */
     NORMAL,
 
@@ -137,34 +154,61 @@ class PathChildrenCache
    * [StartMode.POST_INITIALIZED_EVENT]) the snapshot loads on the executor; when it can't
    * load, the cache never watches, reports [io.etcd.recipes.common.ConnectionState.LOST],
    * and fires no INITIALIZED. With [waitOnStartComplete], that failure is thrown here.
+   *
+   * [StartMode.NORMAL] makes one read, to learn the revision to watch from, whether or not
+   * [waitOnStartComplete] is set. When that fails, or a primed start's executor refuses the load,
+   * this throws and the cache is still unstarted.
    */
   @JvmOverloads
+  @Suppress("TooGenericExceptionCaught")
   fun start(
     mode: StartMode,
     waitOnStartComplete: Boolean = true,
   ): PathChildrenCache {
+    val attempt = StartAttempt(isPrimed = mode != StartMode.NORMAL)
     synchronized(this) {
       if (startCalled.load())
         throw EtcdRecipeRuntimeException("start() already called")
       checkCloseNotCalled()
+      startAttempt = attempt
       startCalled.store(true)
-
-      if (mode == StartMode.BUILD_INITIAL_CACHE || mode == StartMode.POST_INITIALIZED_EVENT) {
-        executor.execute {
-          withRecipeLoggingContext { loadDataAndStartWatcher(mode == StartMode.POST_INITIALIZED_EVENT) }
-        }
-      } else {
-        // NORMAL mode: no snapshot, just start watching from now.
-        setupWatcher(0L)
-        startThreadComplete.set(true)
-      }
     }
 
-    // Wait outside the monitor: an INITIALIZED listener may call rebuild(), clear(), or close()
+    // Outside the monitor: close() needs it, and must not wait for an etcd that doesn't answer
+    try {
+      launch(mode, attempt)
+    } catch (e: Throwable) {
+      startCalled.store(false)
+      attempt.fail(e)
+      throw e
+    }
+
+    // Likewise: an INITIALIZED listener may call rebuild(), clear(), or close()
     if (waitOnStartComplete)
       waitOnStartComplete()
 
     return this
+  }
+
+  private fun launch(
+    mode: StartMode,
+    attempt: StartAttempt,
+  ) {
+    if (mode == StartMode.NORMAL) {
+      // No snapshot, just every change from now on. "Now" is the revision read here, not
+      // whenever the watch goes live: a child created in between would be missed for good.
+      // Every response carries it, so this asks for the least: whether one key exists.
+      val now = client.getResponse(trailingPath, getOption { withCountOnly(true) }, resilience.rpc)
+      synchronized(this) {
+        checkCloseNotCalled() // or nothing would ever close the watch
+        setupWatcher(now.header.revision + 1)
+        attempt.complete.set(true)
+      }
+    } else {
+      executor.execute {
+        withRecipeLoggingContext { loadDataAndStartWatcher(mode == StartMode.POST_INITIALIZED_EVENT, attempt) }
+      }
+    }
   }
 
   fun addListener(listener: PathChildrenCacheListener) {
@@ -193,7 +237,10 @@ class PathChildrenCache
   // every event after the snapshot, with no overlap and no gap. INITIALIZED fires between
   // the two, carrying the snapshot, so it precedes every event the watch delivers.
   @Suppress("TooGenericExceptionCaught")
-  private fun loadDataAndStartWatcher(postInitialized: Boolean) {
+  private fun loadDataAndStartWatcher(
+    postInitialized: Boolean,
+    attempt: StartAttempt,
+  ) {
     loaderThread = Thread.currentThread()
     try {
       val start = TimeSource.Monotonic.markNow()
@@ -210,12 +257,12 @@ class PathChildrenCache
       if (!closeCalled.load()) setupWatcher(resp.header.revision + 1)
     } catch (e: Throwable) {
       logger.error(e) { "Priming $cachePath failed; the cache will not update" }
-      startFailure = e
+      attempt.failure = e
       recordException(e)
       reportConnectionLost()
     } finally {
       loaderThread = null
-      startThreadComplete.set(true)
+      attempt.complete.set(true)
     }
   }
 
@@ -247,9 +294,7 @@ class PathChildrenCache
 
   private fun setupWatcher(startRevision: Long) {
     logger.debug { "Setting up watch for $trailingPath at rev $startRevision" }
-    val watchOption = watchOption {
-      isPrefix(true).also { if (startRevision > 0L) it.withRevision(startRevision) }
-    }
+    val watchOption = watchOption { isPrefix(true).withRevision(startRevision) }
     watcher = withRecipeLoggingContext {
       client.watcher(
         trailingPath,
@@ -306,15 +351,17 @@ class PathChildrenCache
   ): Boolean = waitOnStartComplete(timeUnitToDuration(timeout, timeUnit))
 
   /**
-   * Waits for a primed start to finish loading. Throws [EtcdRecipeRuntimeException] when
-   * the load failed, since the cache then never updates.
+   * Waits for the start in progress to finish: a primed one has loaded its snapshot by then. Throws
+   * [EtcdRecipeRuntimeException] when it failed, since the cache then never updates, or when
+   * [close] ended it.
    */
   @Throws(InterruptedException::class)
   fun waitOnStartComplete(timeout: Duration): Boolean {
     checkStartCalled()
     checkCloseNotCalled()
-    val completed = startThreadComplete.waitUntilTrueWithInterruption(timeout)
-    startFailure?.let { cause -> throw EtcdRecipeRuntimeException("Priming $cachePath failed", cause) }
+    val attempt = checkNotNull(startAttempt) { "started without an attempt" }
+    val completed = attempt.complete.waitUntilTrueWithInterruption(timeout)
+    attempt.failure?.let { cause -> throw EtcdRecipeRuntimeException("Starting $cachePath failed", cause) }
     return completed
   }
 
@@ -407,17 +454,21 @@ class PathChildrenCache
 
   @Synchronized
   override fun doClose() {
-    checkStartCalled()
-
     // Wait for the background loader before touching the watcher: in
     // BUILD_INITIAL_CACHE / POST_INITIALIZED_EVENT modes the watcher is
     // assigned inside loadDataAndStartWatcher() running on `executor`. If
     // close() runs before that task assigns `watcher`, closing here first
     // would no-op on a null reference and the later-assigned watcher (and
     // its dispatcher executor) would leak. A close() from an INITIALIZED
-    // listener runs on the loader itself, which then skips the watch.
-    if (Thread.currentThread() !== loaderThread)
-      startThreadComplete.waitUntilTrue()
+    // listener runs on the loader itself, which then skips the watch. A NORMAL
+    // start has no loader: one that is still reading finds the cache closed, and
+    // only its waiters need releasing.
+    startAttempt?.let { attempt ->
+      when {
+        !attempt.isPrimed -> if (!attempt.complete.get()) attempt.fail(closedWhileStarting())
+        Thread.currentThread() !== loaderThread -> attempt.complete.waitUntilTrue()
+      }
+    }
 
     watcher?.close()
     watcher = null
@@ -426,6 +477,8 @@ class PathChildrenCache
 
     if (userExecutor == null) (executor as ExecutorService).shutdown()
   }
+
+  private fun closedWhileStarting() = EtcdRecipeRuntimeException("$cachePath was closed while starting")
 
   companion object {
     private val logger = KotlinLogging.logger {}

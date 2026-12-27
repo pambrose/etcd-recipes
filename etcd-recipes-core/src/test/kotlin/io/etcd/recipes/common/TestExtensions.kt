@@ -127,6 +127,19 @@ fun blockingThreads(
   exception.checkForException()
 }
 
+/** Runs [block] on a daemon thread, so that a hang can't block the test; whether it ended within [seconds]. */
+fun finishesWithin(
+  seconds: Long,
+  block: () -> Unit,
+): Boolean {
+  val done = CountDownLatch(1)
+  thread(isDaemon = true) {
+    runCatching(block)
+    done.countDown()
+  }
+  return done.await(seconds, TimeUnit.SECONDS)
+}
+
 /** A bounded [CountDownLatch.await]: fails, naming [what], if the latch is still closed after [timeout]. */
 fun CountDownLatch.awaitOrFail(
   timeout: Duration = TEST_WAIT_LIMIT,

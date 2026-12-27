@@ -120,6 +120,10 @@ private suspend fun <T> EtcdLock.holdingLock(
  * safe under dispatcher hopping — unlike [EtcdLock], which is scoped-only. The acquire
  * runs on its own short-lived thread, which the semaphore records as the permit's
  * holder, and a permit acquired just as the caller is cancelled is released again.
+ *
+ * Call [awaitRelease] once for every successful acquire, even one whose permit was lost
+ * since: a coroutine has no thread to identify its permit by, so the semaphore keeps count.
+ * [withPermit] does this for you.
  */
 suspend fun DistributedSemaphore.awaitAcquire(): Unit =
   onOwnThread { thread ->
@@ -132,7 +136,11 @@ suspend fun DistributedSemaphore.awaitTryAcquire(timeout: Duration): Boolean =
     interruptibleAcquire(thread, { tryAcquire(timeout) }, { acquired -> if (acquired) release() })
   }
 
-/** Suspending twin of [DistributedSemaphore.release]. */
+/**
+ * Suspending twin of [DistributedSemaphore.release]. Since the caller isn't the thread that
+ * acquired, it consumes a lost permit before any live one, and returns false: the coroutine
+ * whose permit was lost never gives up another's, though either may be the one told.
+ */
 suspend fun DistributedSemaphore.awaitRelease(): Boolean = etcdInterruptible { release() }
 
 /** Suspending twin of [DistributedSemaphore.availablePermits]. */

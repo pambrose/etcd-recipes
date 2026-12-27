@@ -19,6 +19,7 @@
 package io.etcd.recipes.coroutines
 
 import io.etcd.jetcd.options.GetOption
+import io.etcd.recipes.common.HookedClient
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.doesNotExist
@@ -95,6 +96,19 @@ class SuspendKVTests : StringSpec() {
 
         client.awaitDeleteKey(key)
         client.awaitIsKeyNotPresent(key) shouldBe true
+      }
+    }
+
+    "a suspending presence check survives one failed attempt, as other reads do" {
+      connectToEtcd(urls).use { etcd ->
+        val key = "$base/presence-retry"
+        etcd.awaitPutValue(key, "v")
+        val client = HookedClient(etcd)
+        client.refuseKvCalls.store(1)
+        client.awaitIsKeyPresent(key) shouldBe true
+        client.refuseKvCalls.store(1)
+        client.awaitIsKeyNotPresent(key) shouldBe false
+        etcd.awaitDeleteKey(key)
       }
     }
 

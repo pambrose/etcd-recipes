@@ -82,9 +82,10 @@ the item moves to `claimed/`, a claim marker bound to the consumer's lease goes 
 `claims/`, and the attempt count goes up. `ack`, `requeue`, and `unclaim` are guarded on the
 claim still being theirs. A lapsed lease deletes its markers, so the sweepers (two, running
 concurrently) return those items to the queue, or dead-letter them past `maxDeliveries`. A
-claim whose response is lost is reconciled by re-reading its marker. The model covers two
-consumers (or two threads sharing one instance), lease lapses and early re-grants, lost
-claim responses and failed re-reads, and cancelled receives.
+claim that gets no answer is reconciled by re-reading its marker, and may commit at any time
+until its item moves on: before the re-read, after it, or never. The model covers two
+consumers (or two threads sharing one instance), lease lapses and early re-grants, claims
+that go unanswered or commit late, failed re-reads, and cancelled receives.
 
 | Property | Kind | Guarantees |
 | --- | --- | --- |
@@ -103,7 +104,7 @@ claim responses and failed re-reads, and cancelled receives.
 A consumer that keeps working after its lease lapsed is the at-least-once contract
 (duplicate processing), not a violation.
 
-This spec found three bugs, all fixed:
+This spec found the first three of these bugs, and a code review the fourth. All are fixed:
 
 - **A lost claim response could be reconciled into another thread's claim.** Threads
   sharing one instance share its clientId and lease, which is all the reconciliation
@@ -115,10 +116,18 @@ This spec found three bugs, all fixed:
 - **One such record could overwrite another** for the same item (a shared instance, one
   outage losing four responses), stranding the committed one. The records are keyed by
   claim marker, not item id.
+- **A claim that committed after its re-read was stranded.** The re-read found no marker, which
+  was taken as proof that the claim had failed, but a transaction that timed out can still be
+  on its way. The spec missed it because it had a claim either commit at once or never. It now
+  keeps an unanswered claim in flight, the consumer records it whenever there is no marker,
+  and its sweeper forgets it only once the item has left the revision it is guarded on. The
+  sweeper reads the item before the marker: in the other order, the claim could commit between
+  the two reads.
 
-Models: `WorkQueue.cfg` (2 consumers, 2 items, `maxDeliveries` = 2, a lapse, a lost response,
-a cancelled receive: 7.4M states, about 25 s), `WorkQueueLiveness.cfg` (1 item, two lost
-responses), and `WorkQueueShared.cfg` (two threads sharing one instance). Delayed items,
+Models: `WorkQueue.cfg` (2 consumers, 2 items, `maxDeliveries` = 2, a lapse, a lost response:
+8.7M states, about 22 s), `WorkQueueLiveness.cfg` (1 item, with a cancelled receive),
+`WorkQueueShared.cfg` (two threads sharing one instance), and `WorkQueueLost.cfg` (the same
+with two lost responses, safety only). Delayed items,
 `enqueueAll`, and dead-letter requeue/purge aren't modeled; revisions are counted per item,
 which is exact for these compares, which each check one item's keys.
 

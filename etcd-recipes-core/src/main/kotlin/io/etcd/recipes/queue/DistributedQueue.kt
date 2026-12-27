@@ -18,11 +18,10 @@
 
 package io.etcd.recipes.queue
 
-import com.pambrose.common.util.length
-import com.pambrose.common.util.randomId
 import io.etcd.jetcd.ByteSequence
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.options.GetOption.SortTarget
+import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.asByteSequence
 import kotlin.time.TimeSource
@@ -51,9 +50,7 @@ class DistributedQueue
   fun enqueue(value: ByteSequence) {
     checkCloseNotCalled()
     val start = TimeSource.Monotonic.markNow()
-    client.createUniqueKey(value, resilience.rpc) {
-      keyFormat.format(queuePath, System.currentTimeMillis(), randomId(ITEM_KEY_SUFFIX_LENGTH))
-    }
+    client.createUniqueKey(value, resilience.rpc) { newItemKey(queuePath) }
     resilience.metrics.recordQueue("enqueue", queuePath, start.elapsedNow())
   }
 
@@ -61,20 +58,18 @@ class DistributedQueue
    * Enqueues every value in one transaction (all-or-nothing). Entries share the
    * transaction's revision; their keys embed the argument index so within-batch
    * order follows argument order.
+   *
+   * A batch is limited by etcd's `--max-txn-ops` setting, 128 operations by default: a larger
+   * one enqueues nothing and throws an [EtcdRecipeRuntimeException] that says so.
    */
   fun enqueueAll(values: Collection<ByteSequence>) {
     checkCloseNotCalled()
     if (values.isEmpty()) return
     val start = TimeSource.Monotonic.markNow()
-    client.createUniqueKeys(values.toList(), resilience.rpc) {
-      val millis = System.currentTimeMillis()
-      values.indices.map { index -> batchKeyFormat.format(queuePath, millis, index, randomId(ITEM_KEY_SUFFIX_LENGTH)) }
-    }
+    client.createUniqueKeys(values.toList(), resilience.rpc) { newBatchKeys(queuePath, values.size) }
     resilience.metrics.recordQueue("enqueue", queuePath, start.elapsedNow())
   }
 
-  companion object {
-    private val keyFormat = "%s/%0${Long.MAX_VALUE.length}d-%s"
-    private val batchKeyFormat = "%s/%0${Long.MAX_VALUE.length}d-%05d-%s"
-  }
+  // Empty, but part of the published API
+  companion object
 }

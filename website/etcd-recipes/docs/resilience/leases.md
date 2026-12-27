@@ -39,9 +39,11 @@ were doing; the world simply forgot that you exist. A barrier silently unset, a 
 that vanished from discovery while its process is perfectly healthy — these are bugs,
 and re-establishing the key is both safe and correct.
 
-So the library re-establishes it. `SelfHealingKeepAlive` re-grants a lease, re-runs the
-hook that creates the owned keys under the new lease id, and re-registers the keep-alive
-— paced by `LeaseResilience.retryPolicy`.
+So the library re-establishes it. `SelfHealingKeepAlive` first tries to renew the lease, since
+etcd may still hold it. If etcd says it is gone, it re-grants a lease, re-runs the
+hook that creates the owned keys under the new lease id, and re-registers the keep-alive.
+If etcd doesn't answer, it asks again later. All of it is paced by
+`LeaseResilience.retryPolicy`.
 
 Crucially, re-establishment goes through a **CAS**, not a blind put. If the key
 unexpectedly exists — someone else claimed it during your outage — the establish hook
@@ -239,7 +241,7 @@ is authoritative on its own.
   whether they ever stop. `RetryPolicy.forever` never gives up; `RetryPolicy.never`
   disables healing entirely, restoring the pre-0.12 behaviour where an expired lease
   meant the keys were gone for good.
-- `healOperationTimeout` (default `10s`) — the per-RPC deadline on the re-grant, so a
+- `healOperationTimeout` (default `10s`) — the per-RPC deadline on the renewal and the re-grant, so a
   heal attempt against an unreachable server fails and retries under the policy instead
   of parking forever.
 

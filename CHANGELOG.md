@@ -9,17 +9,112 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.13.1] - 2026-12-26
 
-A maintenance release: newer dependencies, a stricter build, and a fix for a hang in
-`LeaderSelector.close()`, with no change to the public API. The new ABI check compares every
-published module with reference dumps taken from the 0.13.0 sources, and none of them has
-changed. Kotlin callers now need Kotlin 2.4 or newer.
+A maintenance release: newer dependencies, a stricter build, a fix for a hang in
+`LeaderSelector.close()`, and fixes for 25 issues that a code review found. The public API
+gains one exception type, `UndecodableItemException`; nothing in it was changed or removed,
+which the new ABI check confirms against reference dumps taken from the 0.13.0 sources. Kotlin
+callers now need Kotlin 2.4 or newer.
+
+### Behavior changes to know about
+
+- `ServiceProvider.getInstance()` no longer selects an instance whose `enabled` is false.
+  `getAllInstances()`, the queries, and the caches still list it.
+- A typed queue's take that can't decode its item throws the new `UndecodableItemException`
+  rather than the codec's own exception, which is now its `cause`.
+- `ServiceDiscovery.queryForInstance` throws `EtcdRecipeException` for an entry it can't
+  decode, rather than a serialization exception.
+- `LeaderLatch.start()` no longer gives up when etcd is unreachable: it returns, and the latch
+  joins the election once etcd is back. When etcd refuses the latch (it has no permission on the
+  election path, say), `start()` returns too, and the latch reports `LOST`.
+- `PathChildrenCache.start(NORMAL)` makes one small read, so it now throws when etcd can't be
+  reached. The cache can then be started again.
+- A `TypedPathChildrenCache` listener now receives a `CHILD_REMOVED` event with null `data`
+  when the removed child's last value can't be decoded. The event used to be skipped.
+- After a lost hold, `unlock()` returns false once for each `lock()` the hold had, then throws
+  as for any thread that holds nothing. A semaphore needs one `release()` for every successful
+  acquire, including one whose permit was lost since: a release from another thread now
+  consumes a lost permit before a live one.
+
+### Added
+
+- `UndecodableItemException`, thrown by the typed queues' takes and their suspending twins. It
+  carries the item's `key` and raw `value`: the item has left the queue by then, so this is the
+  only copy.
 
 ### Fixed
+
+Locks and semaphore:
+
+- A lost hold is remembered until its owner releases it. Taking the lock again first used to
+  forget the loss, and `unlock()` could then throw, or release the newer hold.
+- A mutex attempt whose lease died just as its lock request was sent could wait forever.
+- A semaphore `release()` from a thread that acquired nothing could give up another holder's
+  live permit while a lost one was still unaccounted for.
+- `tryAcquire(timeout)` bounds the read that checks the permit count too. Releasing a hold won
+  close to a `tryLock` or `tryAcquire` deadline gets the full RPC budget rather than what was
+  left of the deadline, which could leave the lock held until its lease ran out.
+- `interruptOnLockLoss` and `interruptOnPermitLoss` no longer interrupt a thread that has
+  released the hold in the meantime. Likewise, a leader that steps down is interrupted only
+  while it is still in `takeLeadership`.
+
+Queues:
+
+- `DistributedWorkQueue`: a claim whose transaction timed out and then committed after the
+  consumer had re-read its marker was stranded under the consumer's healthy lease. The consumer
+  now remembers every claim that might still commit. A claim that etcd refuses outright is
+  reported at once.
+- `DistributedPriorityQueue` could overwrite a queued item when two enqueues computed the same
+  key. A cancelled take that puts its item back when the key is in use again now queues it at
+  the end of its priority, where the item was lost before.
+- `enqueueAll` with more items than etcd allows in one transaction says so in its exception,
+  naming the batch size and the `--max-txn-ops` setting.
+- Queue keys are formatted the same way whatever the JVM's default locale. Under one with its
+  own digits, such as Arabic, items sorted out of order.
+- `poll(timeout)` and `receive(timeout)` bound their reads by the timeout, so they return close
+  to it when etcd stops answering, not after the whole RPC retry budget.
+
+Waiting and recovery:
+
+- A parked waiter (a lock, a queue take, a barrier) whose re-read failed after its watch
+  recovered could stay parked for good. The re-read is now repeated until it gets an answer. If
+  the event the waiter needs may have been lost, the wait fails once the watch's retry policy
+  gives up.
+- A lease that jetcd reports expired is renewed if etcd still holds it. The old check read its
+  remaining time, which etcd rounds down, so a lease in its last second looked gone. When etcd
+  doesn't answer, the healer asks again rather than granting a second lease.
+- `isKeyPresent` and the start of `DistributedBarrier.waitOnBarrier` make a plain read, which is
+  retried through a brief outage. They used a transaction, which isn't. A timed
+  `DistributedBarrier.waitOnBarrier` returns close to its timeout when etcd stops answering.
+- A `LeaderLatch` whose next term failed to start left the election for good, and went on
+  looking healthy. It now retries under its watch retry policy, and reports `SUSPENDED` until a
+  term starts. It reports `LOST` if it does leave: the policy gave up, etcd refused it, or its
+  client is closed.
+- `LeaderObserver.start()` can be called again after it failed.
+- A reusable recipe such as `LeaderSelector` stopped notifying its connection-state and
+  exception listeners once it had been closed and restarted.
+
+Caches, discovery, and flows:
+
+- `PathChildrenCache` in `NORMAL` mode could miss a child created while `start()` was still
+  setting up its watch. When its executor refuses the initial load, `start()` throws and the
+  cache can be closed or started again; `close()` used to hang.
+- `NodeCache` and `PathChildrenCache` can be closed without having been started, which also
+  frees the latter's executor.
+- `ServiceDiscovery` reports its registrations' health as its own: a lease that couldn't be
+  healed never showed in its `connectionState`, `isHealthy()`, or `exceptions`. The `LOST` it
+  then reports ends when that service is registered again or unregistered.
+- `leadershipAsFlow` always emits the current leader first. A hand-off during its setup could
+  come before it, leaving a collector with the old leader.
+
+Leader election:
 
 - `LeaderSelector.close()` could hang forever after the leadership lease was lost. Stepping
   down interrupts the leader's thread, and an interrupt that arrived while the term was
   already cleaning up skipped the signal `close()` waits for. A `LeaderLatch` that hit this
   stopped running for leader. 0.13.0 is affected.
+- While etcd is unreachable, `LeaderSelector.close()` no longer sits out every retry of the call
+  in progress, which could take two and a half minutes. `LeaderLatch.close()` interrupts a term
+  that is still starting, and its `closeJoinTimeout` now covers closing the term's selector.
 
 ### Changed (dependencies)
 

@@ -37,6 +37,8 @@ class ConnectionStateTests : StringSpec() {
     fun watchEvent(event: WatchRecoveryEvent) = reportRecoveryEvent(event)
 
     fun leaseEvent(event: LeaseEvent) = reportLeaseEvent(event)
+
+    fun mirror(inner: EtcdConnector) = forwardHealthOf(inner)
   }
 
   private val boom = RuntimeException("stream error")
@@ -78,6 +80,54 @@ class ConnectionStateTests : StringSpec() {
       val connector = TestConnector()
       connector.watchEvent(WatchRecoveryEvent.Failed("/k", boom))
       connector.connectionState shouldBe ConnectionState.LOST
+    }
+
+    "a permanent LOST ends when the recipe replaced the stream behind it" {
+      val connector = TestConnector()
+      connector.leaseEvent(LeaseEvent.Failed(7L, null))
+      connector.leaseEvent(LeaseEvent.Restored(1L, 1L)) // another lease's
+      connector.connectionState shouldBe ConnectionState.LOST
+
+      connector.reportStreamRetired(remaining = ConnectionState.SUSPENDED)
+      connector.connectionState shouldBe ConnectionState.SUSPENDED
+      connector.leaseEvent(LeaseEvent.Restored(1L, 1L)) // which was the suspended one
+      connector.connectionState shouldBe ConnectionState.RECONNECTED
+    }
+
+    "replacing a stream of a connector that had no trouble changes nothing" {
+      val connector = TestConnector()
+      connector.reportStreamRetired(remaining = ConnectionState.RECONNECTED)
+      connector.connectionState shouldBe ConnectionState.CONNECTED
+    }
+
+    "a mirrored permanent LOST lasts until its connector reports that it is over" {
+      val inner = TestConnector()
+      val other = TestConnector()
+      val outer = TestConnector()
+      outer.mirror(inner)
+      outer.mirror(other)
+
+      inner.leaseEvent(LeaseEvent.Failed(7L, null))
+      pollUntil(5.seconds) { outer.isLostForGood } shouldBe true
+      other.watchEvent(WatchRecoveryEvent.Suspended("/k", boom))
+      other.watchEvent(WatchRecoveryEvent.Resubscribed("/k", 1))
+      outer.watchEvent(WatchRecoveryEvent.Resubscribed("/k", 1))
+      Thread.sleep(300) // other's events arrive on its notifier
+      outer.connectionState shouldBe ConnectionState.LOST
+
+      inner.reportStreamRetired(remaining = ConnectionState.RECONNECTED)
+      pollUntil(5.seconds) { outer.connectionState == ConnectionState.RECONNECTED } shouldBe true
+    }
+
+    "a connector's own permanent LOST outlasts the recovery of one it mirrors" {
+      val inner = TestConnector()
+      val outer = TestConnector()
+      outer.mirror(inner)
+      outer.watchEvent(WatchRecoveryEvent.Failed("/k", boom))
+      inner.leaseEvent(LeaseEvent.Expired(7L, null))
+      inner.leaseEvent(LeaseEvent.Restored(7L, 8L))
+      Thread.sleep(300) // inner's events arrive on its notifier
+      outer.connectionState shouldBe ConnectionState.LOST
     }
 
     "repeated events do not re-notify" {

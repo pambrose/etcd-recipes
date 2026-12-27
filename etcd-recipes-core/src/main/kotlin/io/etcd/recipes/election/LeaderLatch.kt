@@ -23,16 +23,17 @@ import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdConnector.Companion.DEFAULT_TTL_SECS
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.isClientClosed
+import io.etcd.recipes.common.isLastingRefusal
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.atomics.AtomicBoolean
-import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 /**
  * Runs [receiver] with a started [LeaderLatch], closing it (releasing candidacy) on exit.
@@ -56,6 +57,12 @@ fun <T> withLeaderLatch(
  * leadership term (the selector is one-shot per term), so latches and selectors
  * interoperate in the same election. If the leadership lease is lost (partition past the
  * TTL) the latch steps down, fires [LeaderLatchListener.notLeader], and re-contests.
+ *
+ * A term that can't start (etcd is unreachable) is retried under the `watch` retry policy of
+ * the latch's [ResilienceConfig], which by default never gives up; [connectionState] is
+ * SUSPENDED meanwhile. If the policy does give up, etcd refuses the latch (no permission on
+ * [electionPath], say), or the client is closed, the latch has left the election for good and
+ * reports LOST.
  *
  * One-shot: [start] and [close] may each be called once (unlike the reusable
  * [LeaderSelector]). A parked [await] that never gained leadership is released only by
@@ -99,17 +106,17 @@ class LeaderLatch
 
     override val exceptionContext get() = "LeaderLatch[$electionPath]"
 
-    private val closing = AtomicBoolean(false)
+    // Also ends a wait to retry a term
+    private val closing = BooleanMonitor(false)
 
-    // Serializes inner-selector lifecycle (construct/start) against close(): the worker
-    // holds it across construct+start; doClose() holds it to flip `closing` and close the
-    // current selector. Never the instance monitor (close() is @Synchronized), so a
-    // close() during leadership cannot deadlock. The worker never takes the instance
-    // monitor, so there is no lock inversion.
+    // Which of its two waits the worker is in, so doClose() can end it: starting a term (then
+    // the worker thread itself, to interrupt) or running one (then the term's selector, to
+    // finish). The worker never holds the lock while it waits, so close() doesn't either.
     private val stateLock = Any()
-    private val currentSelector = AtomicReference<LeaderSelector?>(null)
+    private var startingThread: Thread? = null // guarded by stateLock
+    private var runningSelector: LeaderSelector? = null // likewise
     private val leadershipMonitor = BooleanMonitor(false)
-    private val firstTermStarted = BooleanMonitor(false)
+    private val firstTermAttempted = BooleanMonitor(false)
     private val listeners = CopyOnWriteArrayList<LeaderLatchListener>()
     private val notifyExecutor =
       Executors.newSingleThreadExecutor { r ->
@@ -129,6 +136,10 @@ class LeaderLatch
       listeners -= listener
     }
 
+    /**
+     * Joins the election. Returns once the first candidacy is registered, or has failed to
+     * register and will be retried: this doesn't throw when etcd is unreachable.
+     */
     fun start(): LeaderLatch {
       checkCloseNotCalled()
       if (!startCalled.compareAndSet(false, true))
@@ -137,8 +148,8 @@ class LeaderLatch
         thread(start = true, isDaemon = true, name = "leader-latch-$clientId") {
           withRecipeLoggingContext { runTermLoop() }
         }
-      // Block until the first candidacy is registered (or the worker exited early).
-      firstTermStarted.waitUntilTrue()
+      // Block until the first candidacy is registered, or failed (or the worker exited early).
+      firstTermAttempted.waitUntilTrue()
       return this
     }
 
@@ -164,36 +175,7 @@ class LeaderLatch
     private fun runTermLoop() {
       try {
         while (true) {
-          val sel =
-            synchronized(stateLock) {
-              if (closing.load()) return
-              LeaderSelector(
-                client,
-                electionPath,
-                takeLeadershipBlock = { selector ->
-                  onBecameLeader()
-                  // Hold leadership until this term ends (close or step-down). Park on
-                  // waitUntilFinished, NOT waitOnLeadershipComplete — the latter's
-                  // checkCloseNotCalled() would throw once close() runs.
-                  selector.waitUntilFinished()
-                },
-                relinquishLeadershipBlock = { onLostLeadership() },
-                leaseTtlSecs = leaseTtlSecs,
-                executorService = null,
-                clientId = clientId,
-                resilience = resilience,
-                interruptOnLeaseLoss = interruptOnLeaseLoss,
-              ).also {
-                currentSelector.store(it)
-                // Each term's selector is a fresh set of streams: report their health (and
-                // not a retired selector's) as the latch's own, from the start of the term.
-                resetConnectionState()
-                forwardHealthOf(it)
-                it.start()
-              }
-            }
-
-          firstTermStarted.set(true)
+          val sel = startNextTerm() ?: return
 
           try {
             sel.waitUntilFinished()
@@ -204,18 +186,102 @@ class LeaderLatch
 
           runCatching { sel.close() }.onFailure { recordException(it) }
 
-          if (closing.load()) return
+          if (closing.get()) return
           // Otherwise the term ended via step-down: loop back and re-contest with a
           // fresh selector (one selector per full term, so no tight spin).
         }
       } catch (e: Throwable) {
         recordException(e)
+        // This latch is out of the election: don't go on looking healthy
+        if (!closing.get()) reportConnectionLost()
       } finally {
         leadershipMonitor.set(false)
-        firstTermStarted.set(true) // never leave start() blocked if the worker died early
+        firstTermAttempted.set(true) // never leave start() blocked if the worker died early
         startThreadComplete.set(true)
       }
     }
+
+    // Starts the next term's candidacy, or returns null when the latch is closing. A failed
+    // start is retried, paced by the watch retry policy as a selector's own election attempts
+    // are: the latch's owner expects it to stay in the election through an outage. Throws the
+    // last failure once the policy gives up, or when no retry could succeed: etcd refused this
+    // client, or the client is closed.
+    @Suppress("TooGenericExceptionCaught", "ReturnCount")
+    private fun startNextTerm(): LeaderSelector? {
+      val start = TimeSource.Monotonic.markNow()
+      var failures = 0
+      while (true) {
+        val sel = newSelector()
+        val stopForwarding = forwardHealthOf(sel)
+        try {
+          // Each term's selector is a fresh set of streams: report their health (and
+          // not a retired selector's) as the latch's own, from the start of the term.
+          if (failures == 0) resetConnectionState()
+          if (!startUnlessClosing(sel)) return null
+          if (failures > 0) reportConnectionRestored()
+          firstTermAttempted.set(true)
+          return sel
+        } catch (e: Throwable) {
+          stopForwarding()
+          val _ = runCatching { sel.close() }
+          if (closing.get()) return null // close() ended it
+          if (e.isClientClosed() || e.isLastingRefusal()) throw e
+          failures += 1
+          val delay = resilience.watch.retryPolicy.nextDelay(failures, start.elapsedNow()) ?: throw e
+          logger.warn(e) { "Couldn't start a term on $electionPath; retrying in $delay" }
+          recordException(e)
+          reportConnectionSuspended()
+          firstTermAttempted.set(true)
+          if (closing.waitUntilTrueWithInterruption(delay)) return null
+        }
+      }
+    }
+
+    // Starts [sel], which doClose() can interrupt. False when the latch is closing: [sel] then
+    // never started, or is closed again.
+    private fun startUnlessClosing(sel: LeaderSelector): Boolean {
+      synchronized(stateLock) {
+        if (closing.get()) return false
+        startingThread = Thread.currentThread()
+        runningSelector = null
+      }
+      var started = false
+      try {
+        sel.start()
+        started = true
+      } finally {
+        synchronized(stateLock) {
+          startingThread = null
+          if (closing.get()) {
+            Thread.interrupted() // clears doClose()'s, which did its work or came as start() returned
+          } else if (started) {
+            runningSelector = sel
+          }
+        }
+      }
+      val wanted = !closing.get()
+      if (!wanted) sel.close()
+      return wanted
+    }
+
+    private fun newSelector() =
+      LeaderSelector(
+        client,
+        electionPath,
+        takeLeadershipBlock = { selector ->
+          onBecameLeader()
+          // Hold leadership until this term ends (close or step-down). Park on
+          // waitUntilFinished, NOT waitOnLeadershipComplete — the latter's
+          // checkCloseNotCalled() would throw once close() runs.
+          selector.waitUntilFinished()
+        },
+        relinquishLeadershipBlock = { onLostLeadership() },
+        leaseTtlSecs = leaseTtlSecs,
+        executorService = null,
+        clientId = clientId,
+        resilience = resilience,
+        interruptOnLeaseLoss = interruptOnLeaseLoss,
+      )
 
     internal fun onBecameLeader() {
       leadershipMonitor.set(true)
@@ -250,9 +316,10 @@ class LeaderLatch
     }
 
     override fun doClose() {
+      closing.set(true)
       synchronized(stateLock) {
-        closing.store(true)
-        val _ = runCatching { currentSelector.load()?.close() } // unblocks the worker's park
+        startingThread?.interrupt()
+        runningSelector?.requestFinish() // unblocks the worker's park; the worker then closes it
       }
       worker?.let { w ->
         w.join(closeJoinTimeout.inWholeMilliseconds)

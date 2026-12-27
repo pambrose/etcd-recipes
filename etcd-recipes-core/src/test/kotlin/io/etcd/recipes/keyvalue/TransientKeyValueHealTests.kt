@@ -29,6 +29,7 @@ import io.etcd.jetcd.options.PutOption
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.recipes.common.ConnectionState
 import io.etcd.recipes.common.LeaseEvent
+import io.etcd.recipes.common.leaseNotFound
 import io.etcd.recipes.common.pollUntil
 import io.grpc.stub.StreamObserver
 import io.kotest.core.spec.style.StringSpec
@@ -76,6 +77,7 @@ class TransientKeyValueHealTests : StringSpec() {
               observers += secondArg<StreamObserver<LeaseKeepAliveResponse>>()
               mockk<CloseableClient>(relaxed = true)
             }
+            every { keepAliveOnce(any()) } returns CompletableFuture.failedFuture(leaseNotFound())
             every { revoke(any()) } returns CompletableFuture.completedFuture(mockk())
           }
         every { kvClient } returns

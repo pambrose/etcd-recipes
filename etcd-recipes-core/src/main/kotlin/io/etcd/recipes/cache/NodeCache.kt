@@ -214,7 +214,6 @@ class NodeCache<T>
 
     @Synchronized
     override fun doClose() {
-      checkStartCalled()
       watcher?.close()
       watcher = null
       listeners.clear()

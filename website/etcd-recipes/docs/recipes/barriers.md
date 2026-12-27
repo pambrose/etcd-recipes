@@ -58,7 +58,8 @@ Everyone else waits:
     ```
 
 `waitOnBarrier()` blocks until the barrier key is deleted, watching for the DELETE rather
-than polling. The bounded overloads return `false` on timeout:
+than polling. The bounded overloads return `false` on timeout, within about half a second of it
+even when etcd has stopped answering:
 
 === "Kotlin"
 

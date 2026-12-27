@@ -16,6 +16,7 @@
 
 package io.etcd.recipes.coroutines
 
+import io.etcd.recipes.common.causeChain
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -54,9 +55,7 @@ internal suspend fun <T> interruptibleOn(
   } catch (e: CancellationException) {
     throw e
   } catch (e: Exception) {
-    val interrupted =
-      generateSequence<Throwable>(e) { it.cause.takeIf { cause -> cause !== it } }
-        .any { it is InterruptedException }
+    val interrupted = e.causeChain().any { it is InterruptedException }
     if (interrupted || !currentCoroutineContext().isActive)
       throw CancellationException("Cancelled during a blocking etcd call", e)
     throw e

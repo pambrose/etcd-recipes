@@ -27,8 +27,9 @@ import org.slf4j.MDC
 import java.io.Closeable
 import java.util.Collections.synchronizedList
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.AtomicReference
@@ -149,12 +150,16 @@ open class EtcdConnector(
   // Listener callbacks run here, one at a time, in the order they were reported: never on the
   // reporting thread, which can be jetcd's event loop (lease keep-alive callbacks), where a
   // listener that blocks or makes an RPC would stall every lease and watch on the client.
-  private val notifierDelegate =
-    lazy {
-      Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "etcd-recipe-notifier").apply { isDaemon = true }
-      }
-    }
+  // Never shut down, since a restarted recipe needs it again (see notifierOpen); its thread
+  // ends by itself when idle.
+  private val notifier by lazy {
+    ThreadPoolExecutor(1, 1, NOTIFIER_IDLE_SECS, TimeUnit.SECONDS, LinkedBlockingQueue()) { runnable ->
+      Thread(runnable, "etcd-recipe-notifier").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+  }
+
+  // False from the end of close() until a reusable recipe's next start
+  private val notifierOpen = AtomicBoolean(true)
 
   /**
    * Runs [task] on this connector's notifier thread, after everything queued before it. Recipes
@@ -162,11 +167,10 @@ open class EtcdConnector(
    * and interrupt run from jetcd's lease callback). A task queued after [close] is dropped.
    */
   protected fun notifyAsync(task: () -> Unit) {
-    try {
-      notifierDelegate.value.execute { withRecipeLoggingContext(task) }
-    } catch (e: RejectedExecutionException) {
-      logger.debug(e) { "Notification dropped: $exceptionContext is closed" }
-    }
+    if (notifierOpen.load())
+      notifier.execute { withRecipeLoggingContext(task) }
+    else
+      logger.debug { "Notification dropped: $exceptionContext is closed" }
   }
 
   protected fun checkStartCalled() {
@@ -177,16 +181,17 @@ open class EtcdConnector(
   private val connectionStateListeners = CopyOnWriteArrayList<ConnectionStateListener>()
 
   // Serializes a state change with queuing its notification, so listeners see changes in the
-  // order they happened. Also guards lostForGood.
+  // order they happened. Also guards goneForGood.
   private val transitionLock = Any()
 
-  // Set by a LOST from a stream that is gone for good (watch recovery or lease healing
-  // abandoned, or a failed start). Until the recipe restarts, other streams' events can't
-  // clear it: a later RECONNECTED from a healthy stream would otherwise mask a dead one.
-  private var lostForGood = false
+  // Whose streams are gone for good (watch recovery or lease healing abandoned, or a failed
+  // start): this connector's own, or those of one it mirrors (forwardHealthOf). While there is
+  // any, the state stays LOST whatever the other streams report: a later RECONNECTED from a
+  // healthy stream would otherwise mask a dead one.
+  private val goneForGood = mutableListOf<EtcdConnector>()
 
-  /** Whether this connector reported a LOST that nothing but a restart clears. */
-  internal val isLostForGood: Boolean get() = synchronized(transitionLock) { lostForGood }
+  /** Whether this connector reported a LOST that its streams' events don't clear. */
+  internal val isLostForGood: Boolean get() = synchronized(transitionLock) { goneForGood.isNotEmpty() }
 
   /**
    * Coarse connection health, derived passively from the watch-recovery and lease
@@ -215,11 +220,13 @@ open class EtcdConnector(
   /**
    * Returns [connectionState] to [ConnectionState.CONNECTED] when a reusable recipe starts a
    * new cycle, so it does not report the previous cycle's LOST (even one that was otherwise
-   * permanent). Listeners see the transition.
+   * permanent). Listeners see the transition, and are notified again if [close] ended the
+   * previous cycle.
    */
   protected fun resetConnectionState() {
+    notifierOpen.store(true)
     synchronized(transitionLock) {
-      lostForGood = false
+      goneForGood.clear()
       transitionTo(ConnectionState.CONNECTED)
     }
   }
@@ -232,15 +239,38 @@ open class EtcdConnector(
   protected fun reportConnectionLost() = transitionTo(ConnectionState.LOST, forGood = true)
 
   /**
+   * For a recipe that replaced or gave up one of its streams without a restart: the state is now
+   * [remaining], that of its other streams, even if it was a permanent LOST. The recipe must not
+   * call this while another of them is gone for good.
+   */
+  internal fun reportStreamRetired(remaining: ConnectionState) {
+    synchronized(transitionLock) {
+      goneForGood.removeIf { it === this }
+      if (connectionState != ConnectionState.CONNECTED) transitionTo(remaining)
+    }
+  }
+
+  /** Reports [ConnectionState.SUSPENDED] for trouble that no watch or lease event carries, and that may pass. */
+  internal fun reportConnectionSuspended() = transitionTo(ConnectionState.SUSPENDED)
+
+  /** Reports that the trouble behind [reportConnectionSuspended] is over. */
+  internal fun reportConnectionRestored() = transitionTo(ConnectionState.RECONNECTED)
+
+  /**
    * For a recipe built from other recipes: mirrors [inner]'s recorded failures and connection
-   * state into this connector, including a LOST that is permanent. Returns the handle that
-   * stops forwarding (call it when [inner] is retired).
+   * state into this connector, including a LOST that is permanent, until [inner] itself reports
+   * that it is over. Returns the handle that stops forwarding (call it when [inner] is retired).
    */
   protected fun forwardHealthOf(inner: EtcdConnector): () -> Unit {
     val exceptionListener = BackgroundExceptionListener { context, throwable -> recordException(context, throwable) }
     val stateListener =
       ConnectionStateListener { newState, _ ->
-        transitionTo(newState, forGood = newState == ConnectionState.LOST && inner.isLostForGood)
+        val forGood = newState == ConnectionState.LOST && inner.isLostForGood
+        synchronized(transitionLock) {
+          // inner reports nothing else while it is lost for good, so this ends that loss
+          if (!forGood) goneForGood.removeIf { it === inner }
+          transitionTo(newState, forGood, inner)
+        }
       }
     inner.addBackgroundExceptionListener(exceptionListener)
     inner.addConnectionStateListener(stateListener)
@@ -296,13 +326,15 @@ open class EtcdConnector(
   private fun transitionTo(
     newState: ConnectionState,
     forGood: Boolean = false,
+    source: EtcdConnector = this,
   ) {
     // Change and queue the notification under one lock, so listeners (on the notifier thread)
     // see changes in the order they happened. Equal states are dropped, so repeated Suspended
     // reports during one outage notify once. A permanent LOST blocks every other change.
     synchronized(transitionLock) {
-      if (lostForGood) return
-      if (forGood) lostForGood = true
+      val stuck = goneForGood.isNotEmpty()
+      if (forGood && goneForGood.none { it === source }) goneForGood += source
+      if (stuck) return
       val previous = connectionStateRef.exchange(newState)
       // The listeners registered when the state changed get it, even one removed before delivery
       val targets = connectionStateListeners.toList()
@@ -348,7 +380,7 @@ open class EtcdConnector(
       doClose()
     } finally {
       // Notifications already queued (including doClose()'s own) still run; later ones drop
-      if (notifierDelegate.isInitialized()) notifierDelegate.value.shutdown()
+      notifierOpen.store(false)
     }
   }
 
@@ -357,6 +389,7 @@ open class EtcdConnector(
   companion object {
     private val logger = KotlinLogging.logger {}
     internal const val TOKEN_LENGTH = 7
+    private const val NOTIFIER_IDLE_SECS = 10L
 
     /** How many exceptions [exceptions] keeps; older ones count in [droppedExceptionCount]. */
     const val MAX_RECORDED_EXCEPTIONS = 100

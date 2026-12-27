@@ -28,11 +28,13 @@ import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.asString
+import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.getLastChild
 import io.etcd.recipes.common.lessThan
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
 import io.github.oshai.kotlinlogging.KotlinLogging
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -108,7 +110,7 @@ class DistributedPriorityQueue
   ) {
     checkCloseNotCalled()
     val start = TimeSource.Monotonic.markNow()
-    val prefix = "%s/%05d".format(queuePath, priority.toInt())
+    val prefix = "%s/%05d".format(Locale.ROOT, queuePath, priority.toInt())
     newSequentialKV(prefix, value)
     resilience.metrics.recordQueue("enqueue", queuePath, start.elapsedNow())
   }
@@ -120,6 +122,14 @@ class DistributedPriorityQueue
     require(this in 0..UShort.MAX_VALUE.toInt()) { "priority must be in 0..${UShort.MAX_VALUE.toInt()}, was $this" }
     return toUShort()
   }
+
+  // A priority's keys are numbered, and restart once it empties, so an enqueue can reuse the key
+  // of an item that a cancelled receive is about to put back. That item then goes to the end of
+  // its priority.
+  override fun reinsert(
+    takenKey: String,
+    value: ByteSequence,
+  ) = newSequentialKV(takenKey.substringBeforeLast('/'), value)
 
   private fun newSequentialKV(
     prefix: String,
@@ -150,9 +160,11 @@ class DistributedPriorityQueue
 
         val txn =
           client.transaction(resilience.rpc) {
-            val newKey = "%s/%016d".format(prefix, newSeqNum)
+            val newKey = "%s/%016d".format(Locale.ROOT, prefix, newSeqNum)
             val baseKey = "__$prefix"
-            If(lessThan(baseKey, CmpTarget.modRevision(resp.header.revision + 1)))
+            // baseKey guards against other enqueues, and newKey against an item that a
+            // cancelled receive put back since the read, which would otherwise be overwritten
+            If(lessThan(baseKey, CmpTarget.modRevision(resp.header.revision + 1)), newKey.doesNotExist)
             Then(baseKey setTo "", newKey setTo value)
           }
 

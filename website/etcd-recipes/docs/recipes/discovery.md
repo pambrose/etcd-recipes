@@ -40,6 +40,10 @@ data class ServiceInstance(
 }
 ```
 
+Set `enabled` to `false`, and call `updateService`, to take an instance out of rotation
+without unregistering it: a [`ServiceProvider`](#serviceprovider) won't select it, but every
+query, cache, and `getAllInstances()` still lists it.
+
 The fields it does not understand live in `jsonPayload`, an opaque `String` the library
 never parses. `id` is random and assigned at construction: it is the last segment of the
 instance's etcd key, and the `id` that `queryForInstance(name, id)` takes.
@@ -258,6 +262,9 @@ the cache, for `queryForInstances`, and for a provider in either read mode. An e
 cache already held that is overwritten with something unreadable is dropped, and listeners
 get a `DELETE` for it.
 
+`queryForInstance(name, id)` asks for one entry, so it throws instead: an `EtcdRecipeException`
+that names the entry, whether it is missing or unreadable.
+
 Fields this version doesn't know are ignored, so an instance registered by a newer library
 version still decodes.
 
@@ -279,7 +286,7 @@ A client-side load balancer: it takes the cache's instance list, applies a
     ```
 
 `getInstance()` throws `EtcdRecipeException` when nothing is available — whether because
-nothing is registered or because everything has been ejected. It does not return null:
+nothing is registered or because everything is disabled or ejected. It does not return null:
 "no instance to call" is an error your request path has to handle, not a value to
 `?.`-away.
 
@@ -383,8 +390,8 @@ the list is empty; the provider turns that into the `EtcdRecipeException`:
 --8<-- "kotlin/website/discovery/ServiceProviderSnippets.kt:custom-strategy"
 ```
 
-Strategies see only the *available* instances — the live set minus anything currently
-ejected — so a strategy never has to know about `noteError` at all.
+Strategies see only the *available* instances — the live set minus anything disabled or
+currently ejected — so a strategy never has to know about `enabled` or `noteError` at all.
 
 A provider built directly rather than through the façade takes the same `names` path caveat
 as `ServiceCache`. It is Kotlin-only: the constructor's `downPeriod: Duration` parameter

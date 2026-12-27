@@ -78,6 +78,9 @@ fun Client.leadershipAsFlow(
     // Read the current leader, then watch from just past that read, so a hand-off during
     // setup is still delivered.
     val seed = awaitGetResponse(leaderKey, rpc = rpc)
+    // Emit the current leader so a late collector is not left blind, and before there is a watch:
+    // its first events, which may already be waiting, must follow it.
+    send(leadershipOf(seed))
     val recoveryListener = leadershipRecovery(this@leadershipAsFlow, electionPath, leaderKey, rpc)
 
     val watcher =
@@ -103,8 +106,6 @@ fun Client.leadershipAsFlow(
           }
         }
       }
-    // Emit the current leader first so a late collector is not left blind.
-    send(leadershipOf(seed))
     awaitClose { watcher.close() }
   }.buffer(capacity)
 

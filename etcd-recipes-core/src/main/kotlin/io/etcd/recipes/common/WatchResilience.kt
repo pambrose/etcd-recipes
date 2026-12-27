@@ -90,6 +90,17 @@ sealed interface WatchRecoveryEvent {
   ) : WatchRecoveryEvent
 }
 
+/**
+ * Whether events may have been lost before this recovery: always after a compaction, and otherwise
+ * only when there was no revision to resume from. A watch that resumed from one replays the rest.
+ */
+internal fun WatchRecoveryEvent.mayHaveLostEvents(): Boolean =
+  when (this) {
+    is WatchRecoveryEvent.Resynced -> true
+    is WatchRecoveryEvent.Resubscribed -> resumeRevision == 0L
+    is WatchRecoveryEvent.Suspended, is WatchRecoveryEvent.Failed -> false
+  }
+
 fun interface WatchRecoveryListener {
   fun onRecoveryEvent(event: WatchRecoveryEvent)
 }

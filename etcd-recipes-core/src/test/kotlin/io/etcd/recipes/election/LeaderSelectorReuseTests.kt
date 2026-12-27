@@ -19,13 +19,16 @@
 package io.etcd.recipes.election
 
 import io.etcd.recipes.common.connectToEtcd
+import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.urls
+import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.time.Duration.Companion.seconds
 
 // Regression test for: LeaderSelector with the default internal executor
 // could not be re-used after close() because close() shut down the
@@ -97,6 +100,27 @@ class LeaderSelectorReuseTests : StringSpec() {
       } finally {
         userExecutor.shutdown()
         userExecutor.awaitTermination(5, TimeUnit.SECONDS)
+      }
+    }
+
+    "listeners still hear about failures after a close and restart" {
+      connectToEtcd(urls) { client ->
+        val reported = AtomicInt(0)
+        val selector =
+          LeaderSelector(
+            client,
+            "/election/LeaderSelectorReuseTests-listeners",
+            takeLeadershipBlock = { error("term failed") },
+          )
+        selector.addBackgroundExceptionListener { _, _ -> reported.incrementAndFetch() }
+        for (cycle in 1..3) {
+          selector.start()
+          selector.waitOnLeadershipComplete()
+          selector.close()
+          withClue("cycle $cycle's failure never reached the listener") {
+            pollUntil(5.seconds) { reported.load() == cycle } shouldBe true
+          }
+        }
       }
     }
   }

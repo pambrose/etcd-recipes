@@ -23,6 +23,8 @@ import io.etcd.jetcd.KV
 import io.etcd.jetcd.KeyValue
 import io.etcd.jetcd.Lease
 import io.etcd.jetcd.Txn
+import io.etcd.jetcd.common.exception.ErrorCode
+import io.etcd.jetcd.common.exception.EtcdExceptionFactory
 import io.etcd.jetcd.kv.GetResponse
 import io.etcd.jetcd.kv.TxnResponse
 import io.etcd.jetcd.lease.LeaseGrantResponse
@@ -31,12 +33,16 @@ import io.mockk.every
 import io.mockk.mockk
 import java.util.concurrent.CompletableFuture
 
+/** What etcd answers a renewal of a lease that has expired or was revoked with. */
+internal fun leaseNotFound() =
+  EtcdExceptionFactory.newEtcdException(ErrorCode.NOT_FOUND, "etcdserver: requested lease not found")
+
 /**
  * MockK fixture for a [Client] whose every transaction reports failure and whose
  * lease grant returns [leaseId]. Drives a recipe's "lease granted, then CAS fails"
  * path so a test can assert the lease is revoked. Expose [lease] so the caller can
  * `verify { lease.revoke(leaseId) }`. A failed transaction's `Else` read finds a key
- * created at revision 1.
+ * created at revision 1; a plain read finds none.
  */
 internal class FailingLeaseMocks(
   val leaseId: Long,
@@ -58,7 +64,18 @@ internal class FailingLeaseMocks(
         every { txn.Else(*anyVararg()) } returns txn
         every { txn.commit() } returns CompletableFuture.completedFuture(failedTxn)
 
-        val kv = mockk<KV> { every { txn() } returns txn }
+        // Presence checks are count-only reads: no key is there
+        val absent =
+            mockk<GetResponse> {
+                every { kvs } returns emptyList()
+                every { isMore } returns false
+                every { count } returns 0L
+            }
+        val kv =
+            mockk<KV> {
+                every { txn() } returns txn
+                every { get(any(), any()) } returns CompletableFuture.completedFuture(absent)
+            }
 
         val granted = mockk<LeaseGrantResponse> { every { id } returns leaseId }
         every { lease.grant(any()) } returns CompletableFuture.completedFuture(granted)

@@ -215,8 +215,16 @@ with a new selector. The latch reports that selector's health as its own: a
 participation lease that can't heal, or a leader watch that was abandoned, shows up in
 the latch's `connectionState` and `exceptions` as it happens.
 
+A term that can't start, because etcd is unreachable, is retried under the retry policy of the
+latch's [`WatchResilience`](../resilience/index.md), which by default never gives up. That
+includes the first one: `start()` doesn't throw, and the latch joins the election once etcd is
+back. Meanwhile each failure is recorded in `exceptions` and `connectionState` is `SUSPENDED`.
+If a bounded policy gives up, the latch is out of the election for good and reports `LOST`. So it
+is, at once, when no retry could succeed: etcd refuses it (it has no permission on the election
+path, say), or the client is closed.
+
 `close()` waits up to `closeJoinTimeout` (30 seconds by default) for the worker to finish
-before interrupting it. Java sets it through the constructor that ends in
+before interrupting it. A term that is still starting is interrupted right away. Java sets it through the constructor that ends in
 `(closeJoinTimeout, unit)`, since the `Duration` parameter is hidden from Java.
 
 ### Awaiting leadership
@@ -326,6 +334,9 @@ Hand-offs are reported to a `LeaderListener`:
     (The flow API makes the opposite choice and emits the current leader first, because
     a `Flow` has no separate "read the snapshot" surface.)
 
+If etcd can't be reached, `start()` throws and the observer is still unstarted, so you can call
+it again.
+
 `LeaderListener.onError` defaults to a no-op and is invoked when one of your callbacks
 throws, when the underlying watch is abandoned, or when re-reading the leader after a
 recovery fails (that last one is recorded on `exceptions` too). The watch loop keeps
@@ -359,7 +370,8 @@ election exists to prevent. Instead the leader *steps down*:
 - `waitUntilFinished()` and `waitOnLeadershipComplete()` are released,
 - `relinquishLeadership()` (or `LeaderLatchListener.notLeader()`) fires,
 - the cause is recorded in `exceptions` and `connectionState` moves to `LOST`,
-- with `interruptOnLeaseLoss` (the default), the `takeLeadership` thread is interrupted.
+- with `interruptOnLeaseLoss` (the default), the `takeLeadership` thread is interrupted, if it
+  is still in `takeLeadership`.
 
 === "Kotlin"
 

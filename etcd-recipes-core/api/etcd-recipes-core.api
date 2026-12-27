@@ -2057,6 +2057,12 @@ public final class io/etcd/recipes/queue/TypedDistributedQueueKt {
 	public static synthetic fun withTypedDistributedQueue$default (Lio/etcd/jetcd/Client;Ljava/lang/String;Lio/etcd/recipes/common/EtcdCodec;Lio/etcd/recipes/common/ResilienceConfig;Lkotlin/jvm/functions/Function1;ILjava/lang/Object;)Ljava/lang/Object;
 }
 
+public final class io/etcd/recipes/queue/UndecodableItemException : io/etcd/recipes/common/EtcdRecipeRuntimeException {
+	public fun <init> (Ljava/lang/String;Lio/etcd/jetcd/ByteSequence;Ljava/lang/Throwable;)V
+	public final fun getKey ()Ljava/lang/String;
+	public final fun getValue ()Lio/etcd/jetcd/ByteSequence;
+}
+
 public final class io/etcd/recipes/queue/WorkQueueConfig {
 	public fun <init> ()V
 	public fun <init> (J)V
