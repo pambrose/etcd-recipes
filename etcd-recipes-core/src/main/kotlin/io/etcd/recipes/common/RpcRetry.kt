@@ -121,15 +121,17 @@ private fun interrupted(
 private fun Throwable.unwrapped(): Throwable =
   if ((this is ExecutionException || this is CompletionException) && cause != null) cause!! else this
 
+/** This failure, then its cause, the cause's cause, and so on. */
+internal fun Throwable.causeChain(): Sequence<Throwable> = generateSequence(this) { it.cause.takeIf { c -> c !== it } }
+
 // internal: the suspend RPC engine in io.etcd.recipes.coroutines shares this predicate
 internal fun Throwable.isRetriableRpcFailure(): Boolean =
-  generateSequence(this) { it.cause.takeIf { c -> c !== it } }
-    .any { t ->
-      t is TimeoutException ||
-        (t is EtcdException && t.errorCode in RETRIABLE_CODES) ||
-        (t is StatusRuntimeException && t.status.code in RETRIABLE_STATUSES) ||
-        (t is StatusException && t.status.code in RETRIABLE_STATUSES)
-    }
+  causeChain().any { t ->
+    t is TimeoutException ||
+      (t is EtcdException && t.errorCode in RETRIABLE_CODES) ||
+      (t is StatusRuntimeException && t.status.code in RETRIABLE_STATUSES) ||
+      (t is StatusException && t.status.code in RETRIABLE_STATUSES)
+  }
 
 /**
  * Blocks on [future] with the [RpcResilience.operationTimeout] applied but NO retry —

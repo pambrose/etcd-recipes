@@ -339,9 +339,9 @@ private class ResilientWatcher(
   }
 
   private fun compactedRevisionOf(cause: Throwable?): Long? =
-    generateSequence(cause) { it.cause.takeIf { c -> c !== it } }
-      .filterIsInstance<CompactedException>()
-      .firstOrNull()
+    cause?.causeChain()
+      ?.filterIsInstance<CompactedException>()
+      ?.firstOrNull()
       ?.compactedRevision
 
   private fun emit(event: WatchRecoveryEvent) {

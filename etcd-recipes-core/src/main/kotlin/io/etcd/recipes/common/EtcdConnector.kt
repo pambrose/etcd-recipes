@@ -237,6 +237,12 @@ open class EtcdConnector(
    */
   protected fun reportConnectionLost() = transitionTo(ConnectionState.LOST, forGood = true)
 
+  /** Reports [ConnectionState.SUSPENDED] for trouble that no watch or lease event carries, and that may pass. */
+  internal fun reportConnectionSuspended() = transitionTo(ConnectionState.SUSPENDED)
+
+  /** Reports that the trouble behind [reportConnectionSuspended] is over. */
+  internal fun reportConnectionRestored() = transitionTo(ConnectionState.RECONNECTED)
+
   /**
    * For a recipe built from other recipes: mirrors [inner]'s recorded failures and connection
    * state into this connector, including a LOST that is permanent. Returns the handle that

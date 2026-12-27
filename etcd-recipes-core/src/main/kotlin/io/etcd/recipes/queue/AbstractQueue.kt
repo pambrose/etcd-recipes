@@ -36,10 +36,12 @@ import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.WatchRecoveryListener
 import io.etcd.recipes.common.asString
+import io.etcd.recipes.common.awaitUntil
 import io.etcd.recipes.common.deleteOp
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.equalTo
 import io.etcd.recipes.common.getChildCount
+import io.etcd.recipes.common.getFirstChild
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.hasPassed
@@ -120,7 +122,7 @@ abstract class AbstractQueue(
     }
 
   private fun readKeyOrderHead(rpc: RpcResilience): Head {
-    val response = client.getResponse(queuePath.ensureSuffix("/"), getOption { isPrefix(true).withLimit(1) }, rpc)
+    val response = client.getFirstChild(queuePath, SortTarget.KEY, rpc)
     return Head(response.kvs.firstOrNull(), response.header.revision)
   }
 
@@ -276,14 +278,7 @@ abstract class AbstractQueue(
           if (watchLatch.count > 0 && readHead(deadline).entry != null)
             watchLatch.countDown()
 
-          if (deadline == null) {
-            watchLatch.await()
-          } else {
-            val remaining = -deadline.elapsedNow() // negative elapsed = time still left
-            if (remaining > Duration.ZERO) {
-              watchLatch.await(remaining.inWholeMilliseconds, TimeUnit.MILLISECONDS)
-            }
-          }
+          watchLatch.awaitUntil(deadline)
           if (closeCalled.load()) throw EtcdRecipeRuntimeException("Queue $queuePath closed while waiting for an item")
 
           // STRICT ORDERING: whichever PUT woke the watcher is not necessarily the head by
@@ -322,13 +317,10 @@ abstract class AbstractQueue(
           is WatchRecoveryEvent.Resubscribed, is WatchRecoveryEvent.Resynced -> {
             recheckUntilAnswered(
               resilience.watch.retryPolicy,
-              waitEnded = { pause -> watchLatch.await(pause.inWholeMilliseconds, TimeUnit.MILLISECONDS) },
+              watchLatch,
+              watchFailure,
               onFailure = { e -> recordException(e) },
-              onAbandoned = { e ->
-                watchFailure.store(e)
-                watchLatch.countDown()
-              },
-            ) { if (readHead(deadline).entry != null) watchLatch.countDown() }
+            ) { readHead(deadline).entry != null }
           }
 
           is WatchRecoveryEvent.Failed -> {

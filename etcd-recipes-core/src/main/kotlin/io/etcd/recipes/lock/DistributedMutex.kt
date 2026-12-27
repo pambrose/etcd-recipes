@@ -34,10 +34,10 @@ import io.etcd.recipes.common.isLeaseNotFound
 import io.etcd.recipes.common.isRetriableRpcFailure
 import io.etcd.recipes.common.pauseWithin
 import io.etcd.recipes.common.unlock
+import io.etcd.recipes.common.untilDeadline
 import io.etcd.recipes.common.within
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -80,10 +80,7 @@ class DistributedMutex
     val attempt: Attempt,
     // The revision etcd granted the lock at: past the release (or expiry) of every earlier hold
     val fencingToken: Long,
-  ) {
-    // Changed by the owner thread, under [lostHolds]; read by a loss on jetcd's lease thread
-    @Volatile
-    var holdCount = 1
+  ) : ThreadHold(attempt.owner) {
     val acquiredAt: ComparableTimeMark = TimeSource.Monotonic.markNow()
   }
 
@@ -101,8 +98,7 @@ class DistributedMutex
     var future: CompletableFuture<LockResponse>? = null
   }
 
-  private val threadData = ConcurrentHashMap<Thread, LockData>()
-  private val lostHolds = LostHolds() // and the monitor for changes to threadData
+  private val holds = ThreadHolds<LockData>()
   private val attempts = CopyOnWriteArrayList<Attempt>()
   private val lockLostListeners = CopyOnWriteArrayList<LockLostListener>()
 
@@ -137,7 +133,7 @@ class DistributedMutex
     timeUnit: TimeUnit,
   ): Boolean = tryLock(timeUnitToDuration(timeout, timeUnit))
 
-  override val isHeldByCurrentThread: Boolean get() = threadData.containsKey(Thread.currentThread())
+  override val isHeldByCurrentThread: Boolean get() = holds[Thread.currentThread()] != null
 
   override val isLocked: Boolean
     get() {
@@ -147,9 +143,9 @@ class DistributedMutex
       return client.getChildCount(lockPath, resilience.rpc) > 0L
     }
 
-  override val holdCount: Int get() = threadData[Thread.currentThread()]?.holdCount ?: 0
+  override val holdCount: Int get() = holds[Thread.currentThread()]?.holdCount ?: 0
 
-  override val fencingToken: Long get() = threadData[Thread.currentThread()]?.fencingToken ?: -1L
+  override val fencingToken: Long get() = holds[Thread.currentThread()]?.fencingToken ?: -1L
 
   override fun addLockLostListener(listener: LockLostListener) {
     lockLostListeners += listener
@@ -161,35 +157,26 @@ class DistributedMutex
 
   // No checkCloseNotCalled: unlocking after close() is legitimate cleanup — the
   // hold was released by close(), so the caller gets false, not a throw.
-  @Suppress("ReturnCount")
-  override fun unlock(): Boolean {
-    val me = Thread.currentThread()
-    val released =
-      lostHolds.atomically {
-        val data = threadData[me]
-        when {
-          data == null -> {
-            // A live hold comes first: it was taken inside any lost one
-            if (!lostHolds.consume(me))
-              throw IllegalMonitorStateException("Current thread does not hold the lock on $lockPath")
-            logger.debug { "unlock() on $lockPath after the hold was lost or released by close()" }
-            return false
-          }
-
-          data.holdCount > 1 -> {
-            data.holdCount -= 1
-            return true
-          }
-
-          else -> {
-            threadData.remove(me)
-            data
-          }
-        }
+  override fun unlock(): Boolean =
+    when (val release = holds.release(Thread.currentThread())) {
+      is Release.Last -> {
+        releaseHold(release.hold)
+        true
       }
-    releaseHold(released)
-    return true
-  }
+
+      is Release.Nested -> {
+        true
+      }
+
+      is Release.Lost -> {
+        logger.debug { "unlock() on $lockPath after the hold was lost or released by close()" }
+        false
+      }
+
+      is Release.NotHeld -> {
+        throw IllegalMonitorStateException("Current thread does not hold the lock on $lockPath")
+      }
+    }
 
   @Suppress(
     "ReturnCount",
@@ -202,12 +189,7 @@ class DistributedMutex
   private fun acquire(deadline: ComparableTimeMark?): Boolean {
     checkCloseNotCalled()
     val me = Thread.currentThread()
-    lostHolds.atomically {
-      threadData[me]?.let { data ->
-        data.holdCount += 1
-        return true
-      }
-    }
+    if (holds.reenter(me)) return true
 
     while (true) {
       checkCloseNotCalled()
@@ -218,7 +200,7 @@ class DistributedMutex
       // across the hold; its fatal callback drives both mid-wait aborts and
       // lock-lost while holding. A deadline bounds the grant too.
       val lease =
-        try {
+        untilDeadline(deadline) {
           AcquisitionLease(
             client,
             leaseTtlSecs,
@@ -231,10 +213,7 @@ class DistributedMutex
             onFatal = { cause -> onAttemptFatal(attempt, cause) },
             grantRpc = resilience.rpc.within(deadline),
           )
-        } catch (e: EtcdRecipeRuntimeException) {
-          if (deadline.hasPassed()) return false // time ran out during the grant
-          throw e
-        }
+        } ?: return false // time ran out during the grant
       attempts += attempt
       var acquired = false
       try {
@@ -243,7 +222,8 @@ class DistributedMutex
         val future = client.lockClient.lock(lockPath.asByteSequence, lease.leaseId)
         attempt.future = future
         // A close() or a lease death before the line above had no future to complete
-        if (attempt.phase.load() == Phase.DEAD) future.completeExceptionally(abandonedWait())
+        if (attempt.phase.load() == Phase.DEAD)
+          future.completeExceptionally(EtcdRecipeRuntimeException("Lock wait on $lockPath abandoned"))
 
         val response =
           try {
@@ -274,18 +254,18 @@ class DistributedMutex
         // win window always finds the hold to dispossess (or the CAS failure below
         // rolls it back) — never a silently-dead "held" lock.
         val data = LockData(lease, response.key, attempt, response.header.revision)
-        threadData[me] = data
+        holds.publish(data)
         if (attempt.phase.compareAndSet(Phase.WAITING, Phase.HOLDING)) {
           if (closeCalled.load()) {
             // close() landed in the win window: don't hand out a lock on a closed mutex
-            withdrawHold(me, data)
+            holds.withdraw(data)
             abortedByClose()
           }
           acquired = true
           return true
         }
         // The lease died in the win window: roll back and retry as a loser
-        withdrawHold(me, data)
+        holds.withdraw(data)
         continue
       } finally {
         attempts -= attempt
@@ -298,17 +278,6 @@ class DistributedMutex
       }
     }
   }
-
-  // Takes back a hold that was published but never handed to its thread, along with the loss
-  // close() recorded if it drained the hold first.
-  private fun withdrawHold(
-    thread: Thread,
-    data: LockData,
-  ) {
-    lostHolds.atomically { if (!threadData.remove(thread, data)) lostHolds.forget(data) }
-  }
-
-  private fun abandonedWait() = EtcdRecipeRuntimeException("Lock wait on $lockPath abandoned")
 
   private fun awaitLock(
     future: CompletableFuture<LockResponse>,
@@ -343,7 +312,7 @@ class DistributedMutex
     e: Exception,
   ): Boolean = attempt.phase.load() == Phase.DEAD || e.isLeaseNotFound() || e.isRetriableRpcFailure()
 
-  // Cooperative dispossession (once-guarded by the map removal): state flips,
+  // Cooperative dispossession (once-guarded by the hold's removal): state flips,
   // listeners fire, LOST is reported; interruption is opt-in because critical
   // sections are inline user code.
   @Suppress("TooGenericExceptionCaught")
@@ -352,13 +321,9 @@ class DistributedMutex
     cause: Throwable?,
   ) {
     withRecipeLoggingContext {
-      val thread = attempt.owner
       // Only this attempt's hold: a stale event must not take a newer hold of the same thread
-      val data = threadData[thread]?.takeIf { it.attempt === attempt } ?: return
-      lostHolds.atomically {
-        if (!threadData.remove(thread, data)) return
-        lostHolds.record(thread, data, data.holdCount)
-      }
+      val data = holds[attempt.owner]?.takeIf { it.attempt === attempt } ?: return
+      if (!holds.lose(data)) return
       logger.warn(cause) { "Lock on $lockPath lost by $clientId (lease expired)" }
       recordException(cause ?: EtcdRecipeRuntimeException("Lock lease for $lockPath expired; lock lost"))
       reportLeaseEvent(LeaseEvent.Expired(data.acquisitionLease.leaseId, cause))
@@ -372,7 +337,7 @@ class DistributedMutex
             recordException(e)
           }
         }
-        if (interruptOnLockLoss) lostHolds.interruptOwnerOf(data)
+        if (interruptOnLockLoss) holds.interruptOwnerOf(data)
       }
       data.acquisitionLease.closeWithoutRevoke() // lease already gone; no RPC on this thread
     }
@@ -401,11 +366,7 @@ class DistributedMutex
     }
     // Then release every thread's hold, recorded as lost so its owner's later unlock()
     // returns false instead of throwing. Never blocks on user threads.
-    threadData.keys.toList().forEach { thread ->
-      lostHolds.atomically {
-        threadData.remove(thread)?.also { data -> lostHolds.record(thread, data, data.holdCount) }
-      }?.let { data -> releaseHold(data) }
-    }
+    holds.loseAll { data -> releaseHold(data) }
     lockLostListeners.clear()
   }
 

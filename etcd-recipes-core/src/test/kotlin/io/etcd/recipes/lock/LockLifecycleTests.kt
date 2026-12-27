@@ -23,6 +23,7 @@ import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.HookedClient
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
+import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.getChildrenKeys
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
@@ -61,19 +62,6 @@ class LockLifecycleTests : StringSpec() {
   private val base = "/locks/${javaClass.simpleName}"
 
   private fun denied() = StatusRuntimeException(Status.PERMISSION_DENIED.withDescription("denied"))
-
-  // Runs [block] on a daemon thread; true if it finished within [seconds].
-  private fun finishesWithin(
-    seconds: Long,
-    block: () -> Unit,
-  ): Boolean {
-    val done = CountDownLatch(1)
-    thread(isDaemon = true) {
-      runCatching(block)
-      done.countDown()
-    }
-    return done.await(seconds, TimeUnit.SECONDS)
-  }
 
   // Closes [recipe] from another thread while the calling acquisition is granting its lease.
   private fun closeDuringLeaseGrant(

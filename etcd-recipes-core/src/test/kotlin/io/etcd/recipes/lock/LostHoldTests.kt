@@ -63,7 +63,7 @@ class LostHoldTests : StringSpec() {
     client.leaseClient.revoke(entries(client, prefix).minBy { it.createRevision }.lease).get()
   }
 
-  // Loses the calling thread's hold on [lock], calls [release] while a lock-lost listener is
+  // Acquires a hold on a thread of its own, loses it, calls [release] while a lock-lost listener is
   // still running, then lets the listener finish. Whether the thread was interrupted after that.
   private fun interruptedAfterRelease(
     loseHold: () -> Unit,
@@ -87,7 +87,7 @@ class LostHoldTests : StringSpec() {
           release() shouldBe false
           // The thread has moved on to unrelated work
           finishListener.countDown()
-          runCatching { Thread.sleep(1_000) }.exceptionOrNull() is InterruptedException
+          runCatching { Thread.sleep(250) }.exceptionOrNull() is InterruptedException
         }
     }.join(30_000)
     return checkNotNull(outcome) { "the holder thread never finished" }.getOrThrow()

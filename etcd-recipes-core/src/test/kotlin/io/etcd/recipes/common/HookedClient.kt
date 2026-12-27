@@ -135,23 +135,16 @@ class HookedClient(
   /** Runs after the next `watchClient.watch(key, option, listener)` returns its watcher. */
   val afterWatch = AtomicReference<(() -> Unit)?>(null)
 
-  private fun unavailable(what: String) = StatusRuntimeException(Status.UNAVAILABLE.withDescription(what))
+  private fun <T> refused(what: String): CompletableFuture<T> =
+    CompletableFuture.failedFuture(StatusRuntimeException(Status.UNAVAILABLE.withDescription(what)))
 
   // The outcome a KV fault gives a call instead of sending it, or null when none applies
   private fun <T> kvFault(): CompletableFuture<T>? =
     when {
       hangKv.load() -> CompletableFuture()
-      refuseKv.load() || takeOne(refuseKvCalls) -> CompletableFuture.failedFuture(unavailable("call refused"))
+      refuseKv.load() || refuseKvCalls.fetchAndDecrement() > 0 -> refused("call refused")
       else -> null
     }
-
-  private fun takeOne(remaining: AtomicInt): Boolean {
-    while (true) {
-      val n = remaining.load()
-      if (n <= 0) return false
-      if (remaining.compareAndSet(n, n - 1)) return true
-    }
-  }
 
   private val kv =
     object : KV by delegate.kvClient {
@@ -190,7 +183,7 @@ class HookedClient(
 
       override fun revoke(leaseId: Long): CompletableFuture<LeaseRevokeResponse> =
         if (failLeaseRevokes.fetchAndDecrement() > 0) {
-          CompletableFuture.failedFuture(StatusRuntimeException(Status.UNAVAILABLE.withDescription("revoke refused")))
+          refused("revoke refused")
         } else {
           delegate.leaseClient.revoke(leaseId)
         }
@@ -236,13 +229,11 @@ class HookedClient(
       kvFault<TxnResponse>()?.let { return it }
       if (deferNextTxn.compareAndSet(true, false)) {
         deferredTxn.store(real)
-        return CompletableFuture.failedFuture(unavailable("no answer"))
+        return refused("no answer")
       }
       val committed = real.commit()
       if (!loseNextTxnResponse.compareAndSet(true, false)) return committed
-      return committed.thenCompose {
-        CompletableFuture.failedFuture(StatusRuntimeException(Status.UNAVAILABLE.withDescription("response lost")))
-      }
+      return committed.thenCompose { refused("response lost") }
     }
   }
 

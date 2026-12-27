@@ -88,7 +88,9 @@ class LeaderLatchRestartTests : StringSpec() {
           client.refuseKv.store(true)
           revokeLeaderLease(etcd, path)
           pollUntil(20.seconds) { !latch.hasLeadership } shouldBe true
-          Thread.sleep(1_000) // the next term fails to start
+          withClue("the next term started without etcd") {
+            pollUntil(10.seconds) { latch.connectionState == ConnectionState.SUSPENDED } shouldBe true
+          }
           client.refuseKv.store(false)
           withClue("the latch dropped out of the election") { latch.await(20.seconds) shouldBe true }
         }

@@ -19,7 +19,6 @@
 package io.etcd.recipes.queue
 
 import com.pambrose.common.time.timeUnitToDuration
-import com.pambrose.common.util.length
 import com.pambrose.common.util.randomId
 import io.etcd.jetcd.ByteSequence
 import io.etcd.jetcd.Client
@@ -61,7 +60,6 @@ import io.etcd.recipes.common.transaction
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.withWatcher
 import io.github.oshai.kotlinlogging.KotlinLogging
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -254,12 +252,7 @@ class DistributedWorkQueue
     checkCloseNotCalled()
     if (values.isEmpty()) return
     val start = TimeSource.Monotonic.markNow()
-    client.createUniqueKeys(values.toList(), resilience.rpc) {
-      val millis = System.currentTimeMillis()
-      values.indices.map { index ->
-        batchKeyFormat.format(Locale.ROOT, itemsPath, millis, index, randomId(ITEM_KEY_SUFFIX_LENGTH))
-      }
-    }
+    client.createUniqueKeys(values.toList(), resilience.rpc) { newBatchKeys(itemsPath, values.size) }
     resilience.metrics.recordQueue("enqueue", queuePath, start.elapsedNow())
   }
 
@@ -742,11 +735,6 @@ class DistributedWorkQueue
 
   private fun readyMillisOf(basename: String): Long? = basename.substringBefore('-').toLongOrNull()
 
-  private fun newItemKey(
-    parentPath: String,
-    millis: Long,
-  ): String = keyFormat.format(Locale.ROOT, parentPath, millis, randomId(ITEM_KEY_SUFFIX_LENGTH))
-
   // Parks until an item lands in items/ (or the deadline passes), on the resilient
   // watcher. Also wakes at least every sweepInterval so a parked consumer keeps
   // reclaiming even when nothing is enqueued.
@@ -895,8 +883,6 @@ class DistributedWorkQueue
 
   companion object {
     private val logger = KotlinLogging.logger {}
-    private val keyFormat = "%s/%0${Long.MAX_VALUE.length}d-%s"
-    private val batchKeyFormat = "%s/%0${Long.MAX_VALUE.length}d-%05d-%s"
     private const val LEASE_HEAL_PAUSE_MS = 250L
     private val EMPTY_SWEEP_MIN_INTERVAL = 1.seconds
     private val MIN_SWEEP_WAIT = 10.milliseconds

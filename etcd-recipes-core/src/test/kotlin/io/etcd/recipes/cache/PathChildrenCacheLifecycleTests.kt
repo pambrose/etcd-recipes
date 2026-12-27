@@ -18,20 +18,19 @@
 
 package io.etcd.recipes.cache
 
-import io.etcd.jetcd.ByteSequence
 import io.etcd.recipes.cache.PathChildrenCache.StartMode.POST_INITIALIZED_EVENT
 import io.etcd.recipes.cache.PathChildrenCacheEvent.Type.CHILD_REMOVED
 import io.etcd.recipes.cache.PathChildrenCacheEvent.Type.CHILD_UPDATED
 import io.etcd.recipes.cache.PathChildrenCacheEvent.Type.INITIALIZED
 import io.etcd.recipes.common.ConnectionState
-import io.etcd.recipes.common.EtcdCodec
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.HookedClient
-import io.etcd.recipes.common.asByteSequence
+import io.etcd.recipes.common.IntCodec
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.deleteKey
+import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.putValue
 import io.etcd.recipes.common.urls
@@ -70,13 +69,6 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
   private val base = "/cache/${javaClass.simpleName}"
 
   private fun denied() = StatusRuntimeException(Status.PERMISSION_DENIED.withDescription("denied"))
-
-  // Decodes a child's value as an Int, so a non-numeric payload is undecodable.
-  private object IntCodec : EtcdCodec<Int> {
-    override fun encode(value: Int): ByteSequence = value.toString().asByteSequence
-
-    override fun decode(bytes: ByteSequence): Int = bytes.asString.toInt()
-  }
 
   init {
     "a primed start that can't load its snapshot throws instead of reporting a healthy empty cache" {
@@ -281,12 +273,7 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
         val pool = Executors.newSingleThreadExecutor().apply { shutdown() }
         val cache = PathChildrenCache(client, "$base/rejected-start", pool)
         shouldThrow<RejectedExecutionException> { cache.start(true) }
-        val closed = CountDownLatch(1)
-        thread(isDaemon = true) {
-          runCatching { cache.close() }
-          closed.countDown()
-        }
-        withClue("close() hung after a rejected start") { closed.await(10, TimeUnit.SECONDS) shouldBe true }
+        withClue("close() hung after a rejected start") { finishesWithin(10) { cache.close() } shouldBe true }
       }
     }
 

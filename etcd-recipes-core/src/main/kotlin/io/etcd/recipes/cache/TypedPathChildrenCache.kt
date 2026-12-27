@@ -65,10 +65,10 @@ class TypedPathChildrenCache<T>(
 
   // A single adapter on the underlying cache decodes each event and re-emits it to every
   // typed listener, as the untyped cache does. An event whose own value can't be decoded is
-  // skipped, unless it is a removal; a snapshot child that can't be decoded is left out of INITIALIZED. Failures
-  // (decode errors and listener throws) are rethrown once every listener has run, the first
-  // carrying the rest as suppressed, so the underlying cache records them on
-  // untyped.exceptions.
+  // skipped, unless it is a removal; a snapshot child that can't be decoded is left out of
+  // INITIALIZED. Failures (decode errors and listener throws) are rethrown once every listener
+  // has run, the first carrying the rest as suppressed, so the underlying cache records them
+  // on untyped.exceptions.
   @Suppress("TooGenericExceptionCaught")
   private val adapter =
     PathChildrenCacheListener { event ->
@@ -78,13 +78,9 @@ class TypedPathChildrenCache<T>(
           event.childName,
           event.type,
           event.data?.let { data ->
-            try {
-              codec.decode(data)
-            } catch (e: Throwable) {
-              if (event.type != PathChildrenCacheEvent.Type.CHILD_REMOVED) throw e
-              failures += e
-              null
-            }
+            runCatching { codec.decode(data) }
+              .onFailure { if (event.type == PathChildrenCacheEvent.Type.CHILD_REMOVED) failures += it else throw it }
+              .getOrNull()
           },
         ).apply {
           if (event.type == PathChildrenCacheEvent.Type.INITIALIZED)

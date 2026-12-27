@@ -25,15 +25,14 @@ import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.WatchRecoveryListener
+import io.etcd.recipes.common.awaitUntil
 import io.etcd.recipes.common.isKeyNotPresent
 import io.etcd.recipes.common.recheckUntilAnswered
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.withWatcher
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.time.ComparableTimeMark
-import kotlin.time.Duration
 
 /**
  * Shared wait-on-DELETE machinery for the hand-rolled locks (read-write lock,
@@ -134,15 +133,7 @@ internal object WaiterSupport {
         when (event) {
           is WatchRecoveryEvent.Resubscribed, is WatchRecoveryEvent.Resynced -> {
             // A DELETE may have been lost while the stream was dead
-            recheckUntilAnswered(
-              resilience.watch.retryPolicy,
-              waitEnded = { pause -> latch.await(pause.inWholeMilliseconds, TimeUnit.MILLISECONDS) },
-              onFailure = recordException,
-              onAbandoned = { e ->
-                failure.store(e)
-                latch.countDown()
-              },
-            ) { if (shouldWake()) latch.countDown() }
+            recheckUntilAnswered(resilience.watch.retryPolicy, latch, failure, recordException, shouldWake)
           }
 
           is WatchRecoveryEvent.Failed -> {
@@ -171,14 +162,7 @@ internal object WaiterSupport {
       try {
         // Pre-live gap: the awaited DELETE may have landed before the watch went live
         if (latch.count > 0 && shouldWake()) latch.countDown()
-        if (deadline == null) {
-          latch.await()
-        } else {
-          val remaining = -deadline.elapsedNow()
-          if (remaining > Duration.ZERO) {
-            latch.await(remaining.inWholeMilliseconds, TimeUnit.MILLISECONDS)
-          }
-        }
+        latch.awaitUntil(deadline)
       } finally {
         latch.countDown() // ends a recovery's recheck, so the watch can close
       }

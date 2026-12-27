@@ -112,12 +112,13 @@ class ServiceProvider
     // getAllInstances() minus disabled instances and those still inside their down window.
     private fun availableInstances(): List<ServiceInstance> {
       val all = getAllInstances()
-      if (down.isEmpty()) return all.filter { it.enabled }
-      // Forget instances that are gone or whose entry has lapsed. computeIfPresent keeps each
-      // decision atomic with a noteError() on the same instance, so a fresh ejection survives.
-      val present = all.toHashSet()
-      down.keys.forEach { instance ->
-        down.computeIfPresent(instance) { _, entry -> entry.takeUnless { instance !in present || it.isLapsed() } }
+      if (down.isNotEmpty()) {
+        // Forget instances that are gone or whose entry has lapsed. computeIfPresent keeps each
+        // decision atomic with a noteError() on the same instance, so a fresh ejection survives.
+        val present = all.toHashSet()
+        down.keys.forEach { instance ->
+          down.computeIfPresent(instance) { _, entry -> entry.takeUnless { instance !in present || it.isLapsed() } }
+        }
       }
       return all.filter { it.enabled && !isDown(it) }
     }

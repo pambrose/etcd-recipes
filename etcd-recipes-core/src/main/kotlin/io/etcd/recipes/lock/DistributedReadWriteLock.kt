@@ -38,9 +38,9 @@ import io.etcd.recipes.common.pauseWithin
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
+import io.etcd.recipes.common.untilDeadline
 import io.etcd.recipes.common.within
 import io.github.oshai.kotlinlogging.KotlinLogging
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -95,15 +95,12 @@ constructor(
     val rank: Long, // place in line: the entry's create revision, or an inherited one
     // The acquisition this hold came from: a loss is applied only to the hold it belongs to
     val attempt: Attempt,
-  ) {
+  ) : ThreadHold(attempt.owner) {
     // The hold's place in line, later than every conflicting hold granted before it. A
     // downgrade's is the write hold's it inherited: its entry's own, newer revision would
     // outrank a writer queued behind the downgrade and fence that writer out.
     val fencingToken: Long get() = rank
 
-    // Changed by the owner thread, under its side's LostHolds; read by a loss on jetcd's lease thread
-    @Volatile
-    var holdCount = 1
     val acquiredAt: ComparableTimeMark = TimeSource.Monotonic.markNow()
   }
 
@@ -117,10 +114,8 @@ constructor(
     val wake = AtomicReference<CountDownLatch?>(null)
   }
 
-  private val readHolds = ConcurrentHashMap<Thread, EntryData>()
-  private val writeHolds = ConcurrentHashMap<Thread, EntryData>()
-  private val lostReads = LostHolds() // and the monitor for changes to readHolds
-  private val lostWrites = LostHolds() // likewise for writeHolds
+  private val readHolds = ThreadHolds<EntryData>()
+  private val writeHolds = ThreadHolds<EntryData>()
   private val readLostListeners = CopyOnWriteArrayList<LockLostListener>()
   private val writeLostListeners = CopyOnWriteArrayList<LockLostListener>()
   private val attempts = CopyOnWriteArrayList<Attempt>()
@@ -143,8 +138,6 @@ constructor(
   val writeLock: EtcdLock = LockView(Side.WRITE)
 
   private fun holdsFor(side: Side) = if (side == Side.READ) readHolds else writeHolds
-
-  private fun lostHoldsFor(side: Side) = if (side == Side.READ) lostReads else lostWrites
 
   private fun listenersFor(side: Side) = if (side == Side.READ) readLostListeners else writeLostListeners
 
@@ -177,7 +170,7 @@ constructor(
 
     override fun unlock(): Boolean = release(side)
 
-    override val isHeldByCurrentThread: Boolean get() = holdsFor(side).containsKey(Thread.currentThread())
+    override val isHeldByCurrentThread: Boolean get() = holdsFor(side)[Thread.currentThread()] != null
 
     override val isLocked: Boolean
       get() {
@@ -198,54 +191,32 @@ constructor(
     }
   }
 
-  @Suppress("ReturnCount")
-  private fun release(side: Side): Boolean {
-    val me = Thread.currentThread()
-    val holds = holdsFor(side)
-    val lostHolds = lostHoldsFor(side)
-    val released =
-      lostHolds.atomically {
-        val data = holds[me]
-        when {
-          data == null -> {
-            // A live hold comes first: it was taken inside any lost one
-            if (!lostHolds.consume(me))
-              throw IllegalMonitorStateException(
-                "Current thread does not hold the ${side.entryPrefix} lock on $lockPath",
-              )
-            logger.debug {
-              "unlock() on $lockPath (${side.entryPrefix}) after the hold was lost or released by close()"
-            }
-            return false
-          }
-
-          data.holdCount > 1 -> {
-            data.holdCount -= 1
-            return true
-          }
-
-          else -> {
-            holds.remove(me)
-            data
-          }
-        }
+  private fun release(side: Side): Boolean =
+    when (val release = holdsFor(side).release(Thread.currentThread())) {
+      is Release.Last -> {
+        releaseHold(release.hold)
+        true
       }
-    // The hold is over: a fatal event for its lease from now on is stale
-    released.attempt.phase.store(Phase.DEAD)
-    resilience.metrics.recordLockHold(lockPath, released.acquiredAt.elapsedNow())
-    released.lease.close() // revoke (retried) deletes the entry, waking successors
-    return true
-  }
 
-  // Takes back a hold that was published but never handed to its thread, along with the loss
-  // close() recorded if it drained the hold first.
-  private fun withdrawHold(
-    side: Side,
-    thread: Thread,
-    data: EntryData,
-  ) {
-    val lostHolds = lostHoldsFor(side)
-    lostHolds.atomically { if (!holdsFor(side).remove(thread, data)) lostHolds.forget(data) }
+      is Release.Nested -> {
+        true
+      }
+
+      is Release.Lost -> {
+        logger.debug { "unlock() on $lockPath (${side.entryPrefix}) after the hold was lost or released by close()" }
+        false
+      }
+
+      is Release.NotHeld -> {
+        throw IllegalMonitorStateException("Current thread does not hold the ${side.entryPrefix} lock on $lockPath")
+      }
+    }
+
+  private fun releaseHold(data: EntryData) {
+    // The hold is over: a fatal event for its lease from now on is stale
+    data.attempt.phase.store(Phase.DEAD)
+    resilience.metrics.recordLockHold(lockPath, data.acquiredAt.elapsedNow())
+    data.lease.close() // revoke (retried) deletes the entry, waking successors
   }
 
   @Suppress(
@@ -262,13 +233,9 @@ constructor(
   ): Boolean {
     checkCloseNotCalled()
     val me = Thread.currentThread()
-    lostHoldsFor(side).atomically {
-      holdsFor(side)[me]?.let { data ->
-        data.holdCount += 1
-        return true
-      }
-    }
-    if (side == Side.WRITE && readHolds.containsKey(me)) {
+    val holds = holdsFor(side)
+    if (holds.reenter(me)) return true
+    if (side == Side.WRITE && readHolds[me] != null) {
       throw EtcdRecipeRuntimeException(
         "Read-to-write upgrade is not supported on $lockPath (it would self-deadlock)",
       )
@@ -287,7 +254,7 @@ constructor(
       val inheritedRank = inheritedFrom?.rank
       val attempt = Attempt(me, entryKey)
       val lease =
-        try {
+        untilDeadline(deadline) {
           AcquisitionLease(
             client,
             leaseTtlSecs,
@@ -300,10 +267,7 @@ constructor(
             onFatal = { cause -> onEntryFatal(side, attempt, cause) },
             grantRpc = bounded.rpc,
           )
-        } catch (e: EtcdRecipeRuntimeException) {
-          if (deadline.hasPassed()) return false // time ran out during the grant
-          throw e
-        }
+        } ?: return false // time ran out during the grant
       attempts += attempt
       var acquired = false
       try {
@@ -363,17 +327,17 @@ constructor(
               // the win window must always find the hold — or the CAS failure
               // below rolls it back).
               val data = EntryData(lease, entryKey, ownRank, attempt)
-              holdsFor(side)[me] = data
+              holds.publish(data)
               if (attempt.phase.compareAndSet(Phase.WAITING, Phase.HOLDING)) {
                 if (closeCalled.load()) {
                   // close() landed in the win window: don't hand out a lock on a closed lock
-                  withdrawHold(side, me, data)
+                  holds.withdraw(data)
                   abortedByClose()
                 }
                 acquired = true
                 return true
               }
-              withdrawHold(side, me, data)
+              holds.withdraw(data)
               pauseWithin(LEASE_HEAL_PAUSE_MS.milliseconds, deadline)
               continue@outer
             }
@@ -498,14 +462,10 @@ constructor(
     cause: Throwable?,
   ) {
     withRecipeLoggingContext {
-      val thread = attempt.owner
+      val holds = holdsFor(side)
       // Only this attempt's hold: a stale event must not take a newer hold of the same thread
-      val data = holdsFor(side)[thread]?.takeIf { it.attempt === attempt } ?: return
-      val lostHolds = lostHoldsFor(side)
-      lostHolds.atomically {
-        if (!holdsFor(side).remove(thread, data)) return
-        lostHolds.record(thread, data, data.holdCount)
-      }
+      val data = holds[attempt.owner]?.takeIf { it.attempt === attempt } ?: return
+      if (!holds.lose(data)) return
       logger.warn(cause) { "${side.entryPrefix} lock on $lockPath lost by $clientId (lease expired)" }
       recordException(cause ?: EtcdRecipeRuntimeException("Lock lease for $lockPath expired; lock lost"))
       reportLeaseEvent(LeaseEvent.Expired(data.lease.leaseId, cause))
@@ -519,7 +479,7 @@ constructor(
             recordException(e)
           }
         }
-        if (interruptOnLockLoss) lostHolds.interruptOwnerOf(data)
+        if (interruptOnLockLoss) holds.interruptOwnerOf(data)
       }
       data.lease.closeWithoutRevoke() // lease already gone; no RPC on this thread
     }
@@ -533,15 +493,7 @@ constructor(
         attempt.wake.load()?.countDown()
       }
     }
-    [Side.READ, Side.WRITE].forEach { side ->
-      val holds = holdsFor(side)
-      val lostHolds = lostHoldsFor(side)
-      holds.keys.toList().forEach { thread ->
-        lostHolds.atomically {
-          holds.remove(thread)?.also { data -> lostHolds.record(thread, data, data.holdCount) }
-        }?.lease?.close()
-      }
-    }
+    [readHolds, writeHolds].forEach { holds -> holds.loseAll { data -> data.lease.close() } }
     readLostListeners.clear()
     writeLostListeners.clear()
   }

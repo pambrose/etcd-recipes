@@ -16,18 +16,43 @@
 
 package io.etcd.recipes.queue
 
+import com.pambrose.common.util.length
+import com.pambrose.common.util.randomId
 import io.etcd.jetcd.ByteSequence
 import io.etcd.jetcd.Client
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.RpcResilience
+import io.etcd.recipes.common.causeChain
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
+import java.util.Locale
 
 // Random suffix length for queue item keys. 62^16 ≈ 4.8e28 values, so two items created
 // in the same millisecond practically never draw the same key (3 characters gave only
 // 238,328); the create-only writes below make a collision harmless anyway.
 internal const val ITEM_KEY_SUFFIX_LENGTH = 16
+
+private val itemKeyFormat = "%s/%0${Long.MAX_VALUE.length}d-%s"
+private val batchKeyFormat = "%s/%0${Long.MAX_VALUE.length}d-%05d-%s"
+
+// A fresh key under [parentPath] that sorts by [millis]. Locale.ROOT: in a locale with its own
+// digits (Arabic, say) the keys would sort after other producers' keys.
+internal fun newItemKey(
+  parentPath: String,
+  millis: Long = System.currentTimeMillis(),
+): String = itemKeyFormat.format(Locale.ROOT, parentPath, millis, randomId(ITEM_KEY_SUFFIX_LENGTH))
+
+// Fresh keys for a batch of [count] items, which sort in the batch's order.
+internal fun newBatchKeys(
+  parentPath: String,
+  count: Int,
+): List<String> {
+  val millis = System.currentTimeMillis()
+  return List(count) { index ->
+    batchKeyFormat.format(Locale.ROOT, parentPath, millis, index, randomId(ITEM_KEY_SUFFIX_LENGTH))
+  }
+}
 
 // A draw that keeps colliding means the key source is broken, not unlucky.
 private const val MAX_KEY_ATTEMPTS = 10
@@ -78,5 +103,4 @@ private fun batchTooBig(
 
 // etcd rejects such a transaction outright, with a generic INVALID_ARGUMENT status
 private fun Throwable.isTooManyOperations(): Boolean =
-  generateSequence(this) { it.cause.takeIf { c -> c !== it } }
-    .any { it.message.orEmpty().contains("too many operations in txn request") }
+  causeChain().any { it.message.orEmpty().contains("too many operations in txn request") }

@@ -38,6 +38,7 @@ import io.etcd.recipes.common.pauseWithin
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
+import io.etcd.recipes.common.untilDeadline
 import io.etcd.recipes.common.within
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.concurrent.ConcurrentLinkedDeque
@@ -230,7 +231,7 @@ constructor(
   /** [availablePermits] under [rpc], such as the single short attempt of [RpcResilience.PROBE] for a gauge. */
   fun availablePermits(rpc: RpcResilience): Int {
     checkCloseNotCalled()
-    validatePermits(rpc)
+    checkPermits(canonicalPermits(rpc))
     val entries = client.getChildCount(holdersPath, rpc).toInt()
     return (permits - entries).coerceAtLeast(0)
   }
@@ -243,10 +244,11 @@ constructor(
     lostListeners -= listener
   }
 
-  // CAS-create the canonical count, or verify it matches; once per instance.
-  // The ctor stays RPC-free like every recipe, so this runs lazily on first use.
-  private fun validatePermits(rpc: RpcResilience) {
-    if (permitsValidated.load()) return
+  // The permit count etcd has for this path, created from [permits] when there is none; asked
+  // for until a [checkPermits] has passed. The ctor stays RPC-free like every recipe, so this
+  // runs lazily on first use.
+  private fun canonicalPermits(rpc: RpcResilience): Int {
+    if (permitsValidated.load()) return permits
     var canonical = -1
     while (canonical == -1) {
       // -1 = key deleted between the failed CAS and the read; CAS again
@@ -257,6 +259,10 @@ constructor(
         }
       canonical = if (txn.isSucceeded) permits else client.getValue(permitsKey, -1, rpc)
     }
+    return canonical
+  }
+
+  private fun checkPermits(canonical: Int) {
     if (canonical != permits) {
       throw SemaphorePermitMismatchException(semaphorePath, permits, canonical)
     }
@@ -273,14 +279,7 @@ constructor(
   )
   private fun acquireInternal(deadline: ComparableTimeMark?): Boolean {
     checkCloseNotCalled()
-    try {
-      validatePermits(resilience.rpc.within(deadline))
-    } catch (e: SemaphorePermitMismatchException) {
-      throw e
-    } catch (e: EtcdRecipeRuntimeException) {
-      if (deadline.hasPassed()) return false // time ran out during the check
-      throw e
-    }
+    checkPermits(untilDeadline(deadline) { canonicalPermits(resilience.rpc.within(deadline)) } ?: return false)
     val me = Thread.currentThread()
 
     outer@ while (true) {
@@ -292,7 +291,7 @@ constructor(
       val entryKey = "$holdersPath/$clientId:${randomId(TOKEN_LENGTH)}"
       val attempt = Attempt(me, entryKey)
       val lease =
-        try {
+        untilDeadline(deadline) {
           AcquisitionLease(
             client,
             leaseTtlSecs,
@@ -305,10 +304,7 @@ constructor(
             onFatal = { cause -> onEntryFatal(attempt, cause) },
             grantRpc = bounded.rpc,
           )
-        } catch (e: EtcdRecipeRuntimeException) {
-          if (deadline.hasPassed()) return false // time ran out during the grant
-          throw e
-        }
+        } ?: return false // time ran out during the grant
       attempts += attempt
       var acquired = false
       try {

@@ -16,6 +16,8 @@
 
 package io.etcd.recipes.common
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -77,6 +79,30 @@ internal inline fun <T> readWithin(
     if (deadline.hasPassed() && e.isRetriableRpcFailure()) throw DeadlinePassedException(e)
     throw e
   }
+
+/**
+ * What [call] returns, or null when it fails after [deadline] has passed. For RPCs bounded by that
+ * deadline (see [RpcResilience.within]): the failure then means that time ran out.
+ */
+internal inline fun <T : Any> untilDeadline(
+  deadline: ComparableTimeMark?,
+  call: () -> T,
+): T? =
+  try {
+    call()
+  } catch (e: EtcdRecipeRuntimeException) {
+    if (deadline.hasPassed()) null else throw e
+  }
+
+/** Waits for this latch, but not past [deadline]. */
+internal fun CountDownLatch.awaitUntil(deadline: ComparableTimeMark?) {
+  if (deadline == null) {
+    await()
+  } else {
+    val remaining = -deadline.elapsedNow() // negative elapsed = time still left
+    if (remaining > Duration.ZERO) await(remaining.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+  }
+}
 
 /** Sleeps [pause], but not past [deadline]. */
 internal fun pauseWithin(

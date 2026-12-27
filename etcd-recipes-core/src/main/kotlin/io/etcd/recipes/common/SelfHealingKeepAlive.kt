@@ -382,12 +382,11 @@ class EstablishDeclinedException(
  * gRPC [io.grpc.StatusRuntimeException] instead.
  */
 internal fun Throwable.isLeaseNotFound(): Boolean =
-  generateSequence(this) { it.cause.takeIf { c -> c !== it } }
-    .any { t ->
-      (t is EtcdException && t.errorCode == ErrorCode.NOT_FOUND) ||
-        (
-          t is io.grpc.StatusRuntimeException &&
-            t.status.code == io.grpc.Status.Code.NOT_FOUND &&
-            t.message?.contains("lease not found") == true
-        )
-    }
+  causeChain().any { t ->
+    (t is EtcdException && t.errorCode == ErrorCode.NOT_FOUND) ||
+      (
+        t is io.grpc.StatusRuntimeException &&
+          t.status.code == io.grpc.Status.Code.NOT_FOUND &&
+          t.message?.contains("lease not found") == true
+      )
+  }

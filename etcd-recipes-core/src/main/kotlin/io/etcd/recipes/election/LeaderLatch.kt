@@ -23,15 +23,12 @@ import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdConnector.Companion.DEFAULT_TTL_SECS
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
-import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.isClientClosed
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.time.Duration
@@ -108,7 +105,8 @@ class LeaderLatch
 
     override val exceptionContext get() = "LeaderLatch[$electionPath]"
 
-    private val closing = AtomicBoolean(false)
+    // Also ends a wait to retry a term
+    private val closing = BooleanMonitor(false)
 
     // Serializes inner-selector lifecycle (construct/start) against close(): the worker
     // holds it across construct+start; doClose() holds it to flip `closing` and close the
@@ -119,9 +117,6 @@ class LeaderLatch
     private val currentSelector = AtomicReference<LeaderSelector?>(null)
     private val leadershipMonitor = BooleanMonitor(false)
     private val firstTermAttempted = BooleanMonitor(false)
-
-    // Ends a wait to retry a term
-    private val closeSignal = CountDownLatch(1)
     private val listeners = CopyOnWriteArrayList<LeaderLatchListener>()
     private val notifyExecutor =
       Executors.newSingleThreadExecutor { r ->
@@ -191,14 +186,14 @@ class LeaderLatch
 
           runCatching { sel.close() }.onFailure { recordException(it) }
 
-          if (closing.load()) return
+          if (closing.get()) return
           // Otherwise the term ended via step-down: loop back and re-contest with a
           // fresh selector (one selector per full term, so no tight spin).
         }
       } catch (e: Throwable) {
         recordException(e)
         // This latch is out of the election: don't go on looking healthy
-        if (!closing.load()) reportConnectionLost()
+        if (!closing.get()) reportConnectionLost()
       } finally {
         leadershipMonitor.set(false)
         firstTermAttempted.set(true) // never leave start() blocked if the worker died early
@@ -216,33 +211,31 @@ class LeaderLatch
       var failures = 0
       while (true) {
         val sel = newSelector()
-        var stopForwarding = {}
+        val stopForwarding = forwardHealthOf(sel)
         try {
           synchronized(stateLock) {
-            if (closing.load()) return null
+            if (closing.get()) return null
             currentSelector.store(sel)
             // Each term's selector is a fresh set of streams: report their health (and
             // not a retired selector's) as the latch's own, from the start of the term.
             if (failures == 0) resetConnectionState()
-            stopForwarding = forwardHealthOf(sel)
             sel.start()
           }
-          if (failures > 0) reportRecoveryEvent(WatchRecoveryEvent.Resubscribed(electionPath, 0L))
+          if (failures > 0) reportConnectionRestored()
           firstTermAttempted.set(true)
           return sel
         } catch (e: Throwable) {
           stopForwarding()
           val _ = runCatching { sel.close() }
-          if (closing.load()) return null // close() ended it
+          if (closing.get()) return null // close() ended it
+          if (e.isClientClosed()) throw e
           failures += 1
-          val policy = resilience.watch.retryPolicy
-          val delay = if (e.isClientClosed()) null else policy.nextDelay(failures, start.elapsedNow())
-          if (delay == null) throw e
+          val delay = resilience.watch.retryPolicy.nextDelay(failures, start.elapsedNow()) ?: throw e
           logger.warn(e) { "Couldn't start a term on $electionPath; retrying in $delay" }
           recordException(e)
-          reportRecoveryEvent(WatchRecoveryEvent.Suspended(electionPath, e))
+          reportConnectionSuspended()
           firstTermAttempted.set(true)
-          if (closeSignal.await(delay.inWholeMilliseconds, TimeUnit.MILLISECONDS)) return null
+          if (closing.waitUntilTrueWithInterruption(delay)) return null
         }
       }
     }
@@ -299,9 +292,8 @@ class LeaderLatch
     }
 
     override fun doClose() {
-      closeSignal.countDown()
       synchronized(stateLock) {
-        closing.store(true)
+        closing.set(true)
         val _ = runCatching { currentSelector.load()?.close() } // unblocks the worker's park
       }
       worker?.let { w ->

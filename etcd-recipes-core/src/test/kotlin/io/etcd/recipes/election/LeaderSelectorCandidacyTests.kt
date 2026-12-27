@@ -22,6 +22,7 @@ import io.etcd.recipes.common.HookedClient
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.deleteKey
+import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.getValue
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.urls
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
@@ -69,19 +71,6 @@ class LeaderSelectorCandidacyTests : StringSpec() {
         release.await()
       }
     }
-
-  // Runs [block] on a daemon thread; true if it finished within [seconds].
-  private fun finishesWithin(
-    seconds: Long,
-    block: () -> Unit,
-  ): Boolean {
-    val done = CountDownLatch(1)
-    thread(isDaemon = true) {
-      runCatching(block)
-      done.countDown()
-    }
-    return done.await(seconds, TimeUnit.SECONDS)
-  }
 
   init {
     "close() waits for a term won through the leader-key watch" {
@@ -180,6 +169,7 @@ class LeaderSelectorCandidacyTests : StringSpec() {
         val path = "$base/no-late-interrupt"
         client.deleteChildren(path)
         val interruptedCleanups = AtomicInt(0)
+        val steppedDown = Semaphore(0)
         val selector =
           LeaderSelector(
             client,
@@ -192,7 +182,7 @@ class LeaderSelectorCandidacyTests : StringSpec() {
 
               override fun relinquishLeadership(selector: LeaderSelector) {
                 try {
-                  Thread.sleep(20)
+                  steppedDown.acquire()
                 } catch (_: InterruptedException) {
                   interruptedCleanups.incrementAndFetch()
                 }
@@ -204,6 +194,7 @@ class LeaderSelectorCandidacyTests : StringSpec() {
           pollUntil(10.seconds, 1.milliseconds) { selector.isLeader } shouldBe true
           Thread.sleep(2) // let takeLeadership start spinning
           selector.stepDownFromLeadership(null)
+          steppedDown.release() // any interrupt has been sent by now
           selector.close()
         }
         withClue("step-downs interrupted a term's cleanup") { interruptedCleanups.load() shouldBe 0 }

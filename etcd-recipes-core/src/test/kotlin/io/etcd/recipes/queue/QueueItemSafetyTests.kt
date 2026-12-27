@@ -19,13 +19,14 @@
 package io.etcd.recipes.queue
 
 import io.etcd.jetcd.ByteSequence
-import io.etcd.recipes.common.EtcdCodec
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.HookedClient
+import io.etcd.recipes.common.IntCodec
 import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
+import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.getChildrenKeys
 import io.etcd.recipes.common.putValue
 import io.etcd.recipes.common.urls
@@ -41,9 +42,6 @@ import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -62,26 +60,7 @@ import kotlin.time.Duration.Companion.seconds
 class QueueItemSafetyTests : StringSpec() {
   private val base = "/queue/${javaClass.simpleName}"
 
-  // Runs [block] on a daemon thread; true if it finished within [seconds].
-  private fun finishesWithin(
-    seconds: Long,
-    block: () -> Unit,
-  ): Boolean {
-    val done = CountDownLatch(1)
-    thread(isDaemon = true) {
-      runCatching(block)
-      done.countDown()
-    }
-    return done.await(seconds, TimeUnit.SECONDS)
-  }
-
   private fun AbstractQueue.drain(): List<String> = generateSequence { tryDequeue()?.asString }.toList()
-
-  private object IntCodec : EtcdCodec<Int> {
-    override fun encode(value: Int): ByteSequence = value.toString().asByteSequence
-
-    override fun decode(bytes: ByteSequence): Int = bytes.asString.toInt()
-  }
 
   init {
     "a typed take that can't decode its item throws the item's raw value" {

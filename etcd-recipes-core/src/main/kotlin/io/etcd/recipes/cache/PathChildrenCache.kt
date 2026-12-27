@@ -171,7 +171,8 @@ class PathChildrenCache
     if (mode == StartMode.NORMAL) {
       // No snapshot, just every change from now on. "Now" is the revision read here, not
       // whenever the watch goes live: a child created in between would be missed for good.
-      val now = client.getResponse(trailingPath, getOption { isPrefix(true).withCountOnly(true) }, resilience.rpc)
+      // Every response carries it, so this asks for the least: whether one key exists.
+      val now = client.getResponse(trailingPath, getOption { withCountOnly(true) }, resilience.rpc)
       setupWatcher(now.header.revision + 1)
       startThreadComplete.set(true)
     } else {

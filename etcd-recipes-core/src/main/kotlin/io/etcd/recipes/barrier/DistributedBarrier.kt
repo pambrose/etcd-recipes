@@ -278,16 +278,10 @@ constructor(
           is WatchRecoveryEvent.Resubscribed, is WatchRecoveryEvent.Resynced -> {
             recheckUntilAnswered(
               resilience.watch.retryPolicy,
-              waitEnded = { pause -> waitLatch.await(pause.inWholeMilliseconds, TimeUnit.MILLISECONDS) },
+              waitLatch,
+              watchFailure,
               onFailure = { e -> recordException(e) },
-              onAbandoned = { e ->
-                watchFailure.store(e)
-                waitLatch.countDown()
-              },
-            ) {
-              if (!barrierKeyPresent && (barrierPresentAtStart || !waitOnMissingBarriers))
-                waitLatch.countDown()
-            }
+            ) { !barrierKeyPresent && (barrierPresentAtStart || !waitOnMissingBarriers) }
           }
 
           is WatchRecoveryEvent.Failed -> {

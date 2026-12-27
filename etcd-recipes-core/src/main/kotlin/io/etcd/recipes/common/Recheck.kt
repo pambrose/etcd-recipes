@@ -19,6 +19,9 @@ package io.etcd.recipes.common
 import io.etcd.jetcd.common.exception.ClosedClientException
 import io.grpc.Status
 import io.grpc.StatusRuntimeException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.atomics.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.TimeSource
 
@@ -63,7 +66,28 @@ internal fun recheckUntilAnswered(
   }
 }
 
+/**
+ * [recheckUntilAnswered] for a waiter parked on [latch], whose release ends the wait. [shouldWake]
+ * says whether to release it. When the re-read is abandoned, [failure] is set before the latch is
+ * released, so the waiter finds it.
+ */
+internal fun recheckUntilAnswered(
+  policy: RetryPolicy,
+  latch: CountDownLatch,
+  failure: AtomicReference<Throwable?>,
+  onFailure: (Throwable) -> Unit,
+  shouldWake: () -> Boolean,
+) = recheckUntilAnswered(
+  policy,
+  waitEnded = { pause -> latch.await(pause.inWholeMilliseconds, TimeUnit.MILLISECONDS) },
+  onFailure = onFailure,
+  onAbandoned = { e ->
+    failure.store(e)
+    latch.countDown()
+  },
+) { if (shouldWake()) latch.countDown() }
+
 /** Whether this failure means the client itself is closed, so no retry can succeed. */
 internal fun Throwable.isClientClosed(): Boolean =
-  generateSequence(this) { it.cause.takeIf { c -> c !== it } }
+  causeChain()
     .any { it is ClosedClientException || (it is StatusRuntimeException && it.status.code == Status.Code.CANCELLED) }
