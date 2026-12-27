@@ -50,6 +50,7 @@ import kotlin.time.Duration.Companion.seconds
  *
  * - `close()` waits for a term won through the watch, as it does for one won at `start()`;
  * - a step-down can't let a second term start while the first is still unwinding;
+ * - a step-down's interrupt that lands during the term's cleanup can't leave `close()` hanging;
  * - an attempt that fails (not a lost CAS) is retried rather than leaving the election
  *   leaderless;
  * - `start()` can't hang: not on a single-thread executor, not on a closed client, and a
@@ -140,6 +141,34 @@ class LeaderSelectorCandidacyTests : StringSpec() {
         withClue("a second term started on the same selector") { entered.load() shouldBe 1 }
         release.countDown()
         selector.close()
+        client.deleteChildren(path)
+      }
+    }
+
+    "close() returns when a step-down's interrupt lands during the term's cleanup" {
+      connectToEtcd(urls) { client ->
+        val path = "$base/late-interrupt"
+        client.deleteChildren(path)
+        val selector =
+          LeaderSelector(
+            client,
+            path,
+            object : LeaderSelectorListenerAdapter() {
+              override fun takeLeadership(selector: LeaderSelector) {
+                selector.waitUntilFinished()
+              }
+
+              // A step-down releases the term before it interrupts it, so the interrupt can
+              // arrive once cleanup is under way. Deliver one there.
+              override fun relinquishLeadership(selector: LeaderSelector) {
+                Thread.currentThread().interrupt()
+              }
+            },
+          ).start()
+        pollUntil(10.seconds) { selector.isLeader } shouldBe true
+        selector.stepDownFromLeadership(null)
+        withClue("the candidacy never finished") { selector.waitOnLeadershipComplete(15.seconds) shouldBe true }
+        withClue("close() hung") { finishesWithin(15) { selector.close() } shouldBe true }
         client.deleteChildren(path)
       }
     }

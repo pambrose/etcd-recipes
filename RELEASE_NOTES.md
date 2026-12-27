@@ -2,12 +2,16 @@
 
 ## 0.13.1 — 2026-12-26
 
-A maintenance release. The dependencies move forward and the build now guards the public
-API, but the library's behavior and API are unchanged: the new API check compares every
-published module with its 0.13.0 API and finds no difference. Upgrading is a version bump,
-as long as Kotlin callers are on Kotlin 2.4 or newer.
+A maintenance release. It fixes a hang in leader election, moves the dependencies forward,
+and guards the public API in the build. The API itself is unchanged: the new check compares
+every published module with its 0.13.0 API and finds no difference. Upgrading is a version
+bump, as long as Kotlin callers are on Kotlin 2.4 or newer.
 
 ### Highlights
+
+**A leader election hang, fixed.** After losing its lease, a leader could occasionally hang
+forever in `LeaderSelector.close()`, and a `LeaderLatch` on that node stopped running for
+leader. If you use either on 0.13.0, upgrade.
 
 **Dependencies.** The core is built with Kotlin 2.5.0 and brings jetcd 0.8.8 and
 kotlinx-serialization 1.13.0, with every Netty module aligned on 4.2.16. The satellites

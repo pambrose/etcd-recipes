@@ -9,10 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.13.1] - 2026-12-26
 
-A maintenance release: newer dependencies and a stricter build, with no change to the
-library's behavior or public API. The new ABI check compares every published module with
-reference dumps taken from the 0.13.0 sources, and none of them has changed. Kotlin callers
-now need Kotlin 2.4 or newer.
+A maintenance release: newer dependencies, a stricter build, and a fix for a hang in
+`LeaderSelector.close()`, with no change to the public API. The new ABI check compares every
+published module with reference dumps taken from the 0.13.0 sources, and none of them has
+changed. Kotlin callers now need Kotlin 2.4 or newer.
+
+### Fixed
+
+- `LeaderSelector.close()` could hang forever after the leadership lease was lost. Stepping
+  down interrupts the leader's thread, and an interrupt that arrived while the term was
+  already cleaning up skipped the signal `close()` waits for. A `LeaderLatch` that hit this
+  stopped running for leader. 0.13.0 is affected.
 
 ### Changed (dependencies)
 

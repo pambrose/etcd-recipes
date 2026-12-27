@@ -18,6 +18,7 @@
 
 package io.etcd.recipes.election
 
+import com.google.common.util.concurrent.Uninterruptibles
 import com.pambrose.common.concurrent.BooleanMonitor
 import com.pambrose.common.time.timeUnitToDuration
 import com.pambrose.common.util.sleep
@@ -253,11 +254,18 @@ constructor(
   // and can be started again.
   private fun abortStart(helpers: List<Thread>) {
     markLeadershipComplete()
-    helpers.forEach { it.join(HELPER_JOIN_MILLIS) }
+    awaitHelpers(helpers)
     synchronized(startCallLock) {
       startCallAllowed.store(true)
       startThreadComplete.set(true)
     }
+  }
+
+  // Uninterruptibly (the interrupt flag is restored afterwards): a step-down's interrupt can land
+  // as late as this, and cutting the wait short would skip the startThreadComplete that follows
+  // it, which close() waits for without a limit.
+  private fun awaitHelpers(helpers: List<Thread>) {
+    helpers.forEach { Uninterruptibles.joinUninterruptibly(it, HELPER_JOIN_MILLIS, TimeUnit.MILLISECONDS) }
   }
 
   // Watches the leader key for deletions, which only signal the candidacy loop. Anchored just
@@ -353,7 +361,7 @@ constructor(
       recordException(e)
     } finally {
       markLeadershipComplete()
-      helpers.forEach { it.join(HELPER_JOIN_MILLIS) }
+      awaitHelpers(helpers)
       // Both flags flip under startCallLock so a new start() can't interleave and have its
       // reset overwritten.
       synchronized(startCallLock) {
