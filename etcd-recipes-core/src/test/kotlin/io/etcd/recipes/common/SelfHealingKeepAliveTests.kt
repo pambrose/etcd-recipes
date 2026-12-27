@@ -243,23 +243,35 @@ class SelfHealingKeepAliveTests : StringSpec() {
     }
 
     "close() ends a heal attempt that etcd isn't answering, and reports no abandoned heal" {
-      listOf("keepAliveOnce", "grant").forEach { unanswered ->
+      listOf("keepAliveOnce", "grant", "establish").forEach { unanswered ->
         val mocks = HealMocks()
         val asked = CountDownLatch(1)
-        if (unanswered == "grant") {
-          every { mocks.lease.grant(any(), any(), any()) } answers {
-            asked.countDown()
-            CompletableFuture()
+        when (unanswered) {
+          "grant" -> {
+            every { mocks.lease.grant(any(), any(), any()) } answers {
+              asked.countDown()
+              CompletableFuture()
+            }
           }
-        } else {
-          every { mocks.lease.keepAliveOnce(any()) } answers {
-            asked.countDown()
-            CompletableFuture()
+
+          "keepAliveOnce" -> {
+            every { mocks.lease.keepAliveOnce(any()) } answers {
+              asked.countDown()
+              CompletableFuture()
+            }
           }
         }
+        val established = AtomicInt(0)
         val events = CopyOnWriteArrayList<LeaseEvent>()
         val once = LeaseResilience(RetryPolicy.bounded(maxAttempts = 1, delay = 1.milliseconds))
-        val keepAlive = mocks.client.selfHealingKeepAlive(2.seconds, once, { events += it }) { true }
+        val keepAlive =
+          mocks.client.recipeKeepAlive(2.seconds, once, { events += it }, RpcResilience.DEFAULT) { _, rpc ->
+            if (established.incrementAndFetch() > 1) {
+              asked.countDown()
+              awaitRpc(rpc, "establish", CompletableFuture<Unit>()) // the heal's own write
+            }
+            true
+          }
         mocks.observers.first().onCompleted()
         asked.await(5, TimeUnit.SECONDS) shouldBe true
         val elapsed = measureTime { keepAlive.close() }

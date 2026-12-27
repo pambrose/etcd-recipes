@@ -63,7 +63,8 @@ class SelfHealingKeepAlive internal constructor(
   private val resilience: LeaseResilience,
   private val rpc: RpcResilience,
   private val leaseListener: LeaseListener?,
-  private val establish: (lease: LeaseGrantResponse) -> Boolean,
+  // Given the RPC budget to use: a heal's calls end with close(), which would otherwise wait for them
+  private val establish: (lease: LeaseGrantResponse, rpc: RpcResilience) -> Boolean,
 ) : Closeable {
   // The healer's thread, so close() from a lease listener running on it doesn't wait on itself
   @Volatile
@@ -81,8 +82,9 @@ class SelfHealingKeepAlive internal constructor(
     }
   private val closed = AtomicBoolean(false)
 
-  // A heal attempt's own RPCs, which close() would otherwise wait for
+  // A heal attempt's RPCs, which close() would otherwise wait for
   private val healRpcs = RpcScope()
+  private val healHookRpc = rpc.until(healRpcs)
 
   // Set when a transient stream error was reported; the next renewal reports the recovery
   private val transientlySuspended = AtomicBoolean(false)
@@ -113,7 +115,7 @@ class SelfHealingKeepAlive internal constructor(
     val granted = client.leaseGrant(ttl, rpc)
     val established =
       try {
-        establish(granted)
+        establish(granted, rpc)
       } catch (e: Throwable) {
         // Nothing is holding the lease if the hook blew up part-way, so release it
         // here rather than strand it in etcd until its TTL runs out.
@@ -318,7 +320,7 @@ class SelfHealingKeepAlive internal constructor(
   ): Boolean {
     val established =
       try {
-        establish(granted)
+        establish(granted, healHookRpc)
       } catch (e: Throwable) {
         client.leaseRevoke(granted, rpc)
         throw e
@@ -367,6 +369,18 @@ fun Client.selfHealingKeepAlive(
   leaseListener: LeaseListener? = null,
   rpc: RpcResilience = RpcResilience.DEFAULT,
   establish: (lease: LeaseGrantResponse) -> Boolean,
+): SelfHealingKeepAlive = recipeKeepAlive(ttl, resilience, leaseListener, rpc) { lease, _ -> establish(lease) }
+
+/**
+ * [selfHealingKeepAlive] for a recipe whose [establish] makes RPCs. It is given the budget for
+ * them: [rpc], and on a heal one that ends with the keep-alive, so that closing it doesn't wait.
+ */
+internal fun Client.recipeKeepAlive(
+  ttl: Duration,
+  resilience: LeaseResilience,
+  leaseListener: LeaseListener?,
+  rpc: RpcResilience,
+  establish: (lease: LeaseGrantResponse, rpc: RpcResilience) -> Boolean,
 ): SelfHealingKeepAlive = SelfHealingKeepAlive(this, ttl, resilience, rpc, leaseListener, establish).also { it.start() }
 
 /**

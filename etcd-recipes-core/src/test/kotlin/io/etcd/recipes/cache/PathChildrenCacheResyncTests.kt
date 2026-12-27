@@ -32,14 +32,18 @@ import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.pollUntil
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
+import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.comparables.shouldBeLessThan
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTime
 
 /**
  * Drives [PathChildrenCache] through a compaction-killed watch with a mocked jetcd
@@ -54,7 +58,10 @@ class PathChildrenCacheResyncTests : StringSpec() {
   ) {
     val listeners = CopyOnWriteArrayList<Watch.Listener>()
     val options = CopyOnWriteArrayList<WatchOption>()
-    private val getCount = AtomicInt(0)
+    val getCount = AtomicInt(0)
+
+    /** While set, a GET is never answered. */
+    val hangGets = AtomicBoolean(false)
 
     private fun kv(
       name: String,
@@ -82,7 +89,11 @@ class PathChildrenCacheResyncTests : StringSpec() {
         every { kvClient } returns
           mockk<KV> {
             every { get(any<ByteSequence>(), any()) } answers {
-              CompletableFuture.completedFuture(getResponse())
+              if (hangGets.load()) {
+                CompletableFuture<GetResponse>().also { getCount.incrementAndFetch() }
+              } else {
+                CompletableFuture.completedFuture(getResponse())
+              }
             }
           }
         every { watchClient } returns
@@ -133,6 +144,19 @@ class PathChildrenCacheResyncTests : StringSpec() {
           events.size shouldBe 3
         }
       }
+    }
+
+    "close() ends a resync that etcd isn't answering, and reports no failure" {
+      val mocks = CacheMocks("/cache/resync-stuck")
+      val cache = PathChildrenCache(mocks.client, mocks.cachePath).start(true)
+      mocks.hangGets.store(true)
+      mocks.listeners.first().onError(EtcdExceptionFactory.newCompactedException(15))
+      mocks.listeners.first().onCompleted()
+      pollUntil(10.seconds) { mocks.getCount.load() == 2 } shouldBe true
+
+      val elapsed = measureTime { cache.close() }
+      withClue("close() took $elapsed") { elapsed shouldBeLessThan 2.seconds }
+      cache.exceptions.shouldBeEmpty()
     }
   }
 }

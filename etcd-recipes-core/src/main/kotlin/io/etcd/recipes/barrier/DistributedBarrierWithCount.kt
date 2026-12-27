@@ -44,6 +44,7 @@ import io.etcd.recipes.common.WatchRecoveryListener
 import io.etcd.recipes.common.appendToPath
 import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.asString
+import io.etcd.recipes.common.deadlineIn
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.deleteOp
 import io.etcd.recipes.common.doesNotExist
@@ -52,13 +53,14 @@ import io.etcd.recipes.common.forCleanup
 import io.etcd.recipes.common.getChildCount
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.idempotentTransaction
 import io.etcd.recipes.common.isRpcEnded
+import io.etcd.recipes.common.isWaitOver
 import io.etcd.recipes.common.mayHaveLostEvents
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.recheckUntilAnswered
-import io.etcd.recipes.common.retryRpc
+import io.etcd.recipes.common.recipeKeepAlive
 import io.etcd.recipes.common.rpcWithin
-import io.etcd.recipes.common.selfHealingKeepAlive
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.timeLeft
 import io.etcd.recipes.common.watchOption
@@ -72,7 +74,6 @@ import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 
 /*
     A round is identified by /ready's createRevision: the first arrival creates /ready, and
@@ -147,13 +148,10 @@ constructor(
     rpc: RpcResilience,
   ): Long {
     val response =
-      retryRpc(rpc, "joinBarrier($readyPath)") {
-        client.kvClient
-          .txn()
-          .If(readyPath.doesNotExist)
-          .Then(readyPath setTo token)
-          .Else(Op.get(readyPath.asByteSequence, GetOption.DEFAULT))
-          .commit()
+      client.idempotentTransaction(rpc, "joinBarrier($readyPath)") {
+        If(readyPath.doesNotExist)
+        Then(readyPath setTo token)
+        Else(Op.get(readyPath.asByteSequence, GetOption.DEFAULT))
       }
     // A started round is the revision that created /ready; a joined one, /ready's createRevision
     return if (response.isSucceeded)
@@ -171,13 +169,10 @@ constructor(
     rpc: RpcResilience,
   ): Boolean {
     val response =
-      retryRpc(rpc, "registerWaiter($path)") {
-        client.kvClient
-          .txn()
-          .If(path.doesNotExist)
-          .Then(path.setTo(token, putOption { withLeaseId(lease.id) }))
-          .Else(Op.get(path.asByteSequence, GetOption.DEFAULT))
-          .commit()
+      client.idempotentTransaction(rpc, "registerWaiter($path)") {
+        If(path.doesNotExist)
+        Then(path.setTo(token, putOption { withLeaseId(lease.id) }))
+        Else(Op.get(path.asByteSequence, GetOption.DEFAULT))
       }
     return response.isSucceeded || response.getResponses.first().kvs.any { it.lease == lease.id }
   }
@@ -191,12 +186,9 @@ constructor(
     rpc: RpcResilience,
   ): Boolean =
     try {
-      retryRpc(rpc, "releaseBarrier($readyPath)") {
-        client.kvClient
-          .txn()
-          .If(equalTo(readyPath, CmpTarget.createRevision(round)))
-          .Then(deleteOp(readyPath))
-          .commit()
+      client.idempotentTransaction(rpc, "releaseBarrier($readyPath)") {
+        If(equalTo(readyPath, CmpTarget.createRevision(round)))
+        Then(deleteOp(readyPath))
       }
       true
     } catch (e: EtcdRecipeRuntimeException) {
@@ -226,9 +218,9 @@ constructor(
   fun waitOnBarrier(timeout: Duration): Boolean {
     checkCloseNotCalled()
     return try {
-      waitUntil(if (timeout.isInfinite()) null else TimeSource.Monotonic.markNow() + timeout)
+      waitUntil(deadlineIn(timeout))
     } catch (e: EtcdRecipeRuntimeException) {
-      if (e !is DeadlinePassedException && !e.isRpcEnded()) throw e
+      if (!e.isWaitOver()) throw e
       logger.debug(e) { "The wait on $barrierPath ended during an RPC" }
       false
     }
@@ -319,12 +311,14 @@ constructor(
         try {
           withRecipeLoggingContext {
             bounded { rpc ->
-              client.selfHealingKeepAlive(
+              client.recipeKeepAlive(
                 leaseTtlSecs.seconds,
                 resilience.lease,
                 leaseListener = { event -> recordLeaseEvent(event, "Waiter", barrierPath, logger) },
                 rpc = rpc,
-              ) { lease -> !keepAliveClosed.get() && registerWaiter(myWaitingPath, uniqueToken, lease, rpc) }
+              ) { lease, hookRpc ->
+                !keepAliveClosed.get() && registerWaiter(myWaitingPath, uniqueToken, lease, hookRpc)
+              }
             }
           }
         } catch (e: EtcdRecipeRuntimeException) {

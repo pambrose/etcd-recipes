@@ -99,9 +99,14 @@ Waiting and recovery:
   `setBarrier()` or `removeBarrier()`, and of a `PathChildrenCache`'s `start()`, in any mode. The
   ended call throws. `close()` used to wait for it, about two and a half minutes with the default
   retries. A `PathChildrenCache` listener still handling `INITIALIZED` holds up `close()` for at
-  most five seconds.
-- Revoking a lease that etcd doesn't answer for is given up after the lease's TTL, when it would
-  have expired anyway. Closing a recipe that holds a lease used to wait 30 seconds for it.
+  most five seconds. A thread in `DistributedBarrier.waitOnBarrier` is released, and the wait
+  returns false, even while it is waiting for etcd to answer.
+- Closing a recipe ends the re-creation of its key after a lost lease, and a `PathChildrenCache`'s
+  re-read after a compaction, when etcd isn't answering. `close()` could wait five seconds for
+  each.
+- Except in the lock recipes, revoking a lease that etcd doesn't answer for is given up after the
+  lease's TTL, when it would have expired anyway. Closing a recipe that holds a lease used to wait
+  30 seconds for it.
 - A `LeaderLatch` whose next term failed to start left the election for good, and went on
   looking healthy. It now retries under its watch retry policy, and reports `SUSPENDED` until a
   term starts. It reports `LOST` if it does leave: the policy gave up, etcd refused it, or its

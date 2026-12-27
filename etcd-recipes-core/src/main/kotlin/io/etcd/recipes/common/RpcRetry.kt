@@ -107,18 +107,11 @@ private fun <T> CompletableFuture<T>.awaitBounded(
   rpc: RpcResilience,
   onTimeout: (TimeoutException, Duration) -> Nothing,
 ): T {
-  val scope = rpc.scope ?: return awaitAttempt(rpc, onTimeout)
-  return scope.awaitIn(this) { awaitAttempt(rpc, onTimeout) }
-}
-
-private fun <T> CompletableFuture<T>.awaitAttempt(
-  rpc: RpcResilience,
-  onTimeout: (TimeoutException, Duration) -> Nothing,
-): T {
+  val scope = rpc.scope
   val timeout = rpc.attemptTimeout
-  if (!timeout.isFinite()) return get()
+  val wait = { if (timeout.isFinite()) get(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS) else get() }
   return try {
-    get(timeout.inWholeMilliseconds, TimeUnit.MILLISECONDS)
+    if (scope == null) wait() else scope.awaitIn(this, wait)
   } catch (e: TimeoutException) {
     cancel(true)
     onTimeout(e, timeout)

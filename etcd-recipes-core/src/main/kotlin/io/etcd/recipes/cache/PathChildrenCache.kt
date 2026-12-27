@@ -35,6 +35,7 @@ import io.etcd.recipes.cache.PathChildrenCacheEvent.Type.CHILD_UPDATED
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.WatchRecoveryListener
 import io.etcd.recipes.common.asPair
@@ -311,7 +312,7 @@ class PathChildrenCache
         watchOption,
         resilience.watch,
         recoveryListener = { event -> onRecoveryEvent(event) },
-        resyncWith = { reconcile(emitEvents = true) },
+        resyncWith = { reconcile(emitEvents = true, closableRpc) }, // close() waits for the dispatcher
       ) { watchResponse ->
         watchResponse.events
           .forEach { event ->
@@ -382,7 +383,7 @@ class PathChildrenCache
    * already applied is re-read rather than applied, so a concurrent event is never undone.
    */
   fun rebuild() {
-    reconcile(emitEvents = false)
+    reconcile(emitEvents = false, resilience.rpc)
   }
 
   // Snapshot etcd's current children, reconcile the live map in place, and return the
@@ -390,10 +391,13 @@ class PathChildrenCache
   // and on the watch dispatcher for a compaction resync, so it takes applyLock rather than
   // the cache monitor (which a concurrent close() may hold). A resync emits the gap's
   // changes as events, since no watch event will ever report them.
-  private fun reconcile(emitEvents: Boolean): Long {
+  private fun reconcile(
+    emitEvents: Boolean,
+    rpc: RpcResilience,
+  ): Long {
     repeat(MAX_SNAPSHOT_ATTEMPTS) {
       val start = TimeSource.Monotonic.markNow()
-      val resp = client.getResponse(trailingPath, childrenOption(), resilience.rpc)
+      val resp = client.getResponse(trailingPath, childrenOption(), rpc)
       val snapshotRevision = resp.header.revision
       val fresh = resp.kvs.associate { kv -> kv.key.asString.substring(trailingPath.length) to kv.value }
       val changes =

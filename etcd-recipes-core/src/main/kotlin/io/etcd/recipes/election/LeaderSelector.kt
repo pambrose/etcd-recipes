@@ -55,7 +55,7 @@ import io.etcd.recipes.common.leaseGrant
 import io.etcd.recipes.common.leaseRevoke
 import io.etcd.recipes.common.mayHaveLostEvents
 import io.etcd.recipes.common.putOption
-import io.etcd.recipes.common.selfHealingKeepAlive
+import io.etcd.recipes.common.recipeKeepAlive
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
 import io.etcd.recipes.common.watchOption
@@ -225,12 +225,10 @@ constructor(
       leadershipComplete.set(false)
       startThreadComplete.set(false)
       startCalled.store(true)
-      closeCalled.store(false)
       electedLeader.store(false)
       startCallAllowed.store(false)
       attemptSignals.clear()
-      closableRpcs.reopen()
-      resetConnectionState()
+      reopen()
     }
 
     val watchReady = CompletableFuture<Unit>()
@@ -242,7 +240,7 @@ constructor(
       executor.execute { withRecipeLoggingContext { runCandidacy(helpers) } }
     } catch (e: Throwable) {
       // A failed or interrupted watch setup, or e.g. a shut-down user executor rejecting the candidacy
-      abortStart(helpers)
+      endCandidacy(helpers)
       throw startFailure(e)
     }
     return this
@@ -264,22 +262,20 @@ constructor(
       }
     }
 
-  // Undoes a start() that failed before its candidacy began, so the selector stays closable
-  // and can be started again.
-  private fun abortStart(helpers: List<Thread>) {
+  // Ends the candidacy, or a start() that failed before it began, so that the selector can be
+  // closed or started again.
+  private fun endCandidacy(helpers: List<Thread>) {
     markLeadershipComplete()
-    awaitHelpers(helpers)
+    // Uninterruptibly (the interrupt flag is restored afterwards): an interrupt that reached this
+    // thread during the term's cleanup (from a listener, say) would cut the wait short and skip the
+    // startThreadComplete that follows it, which close() waits for without a limit.
+    helpers.forEach { Uninterruptibles.joinUninterruptibly(it, HELPER_JOIN_MILLIS, TimeUnit.MILLISECONDS) }
+    // Both flags flip under startCallLock so a new start() can't interleave and have its
+    // reset overwritten.
     synchronized(startCallLock) {
       startCallAllowed.store(true)
       startThreadComplete.set(true)
     }
-  }
-
-  // Uninterruptibly (the interrupt flag is restored afterwards): an interrupt that reached this
-  // thread during the term's cleanup (from a listener, say) would cut the wait short and skip the
-  // startThreadComplete that follows it, which close() waits for without a limit.
-  private fun awaitHelpers(helpers: List<Thread>) {
-    helpers.forEach { Uninterruptibles.joinUninterruptibly(it, HELPER_JOIN_MILLIS, TimeUnit.MILLISECONDS) }
   }
 
   // Watches the leader key for deletions, which only signal the candidacy loop. Anchored just
@@ -413,14 +409,7 @@ constructor(
       logger.error(e) { "In the candidacy on $electionPath" }
       recordException(e)
     } finally {
-      markLeadershipComplete()
-      awaitHelpers(helpers)
-      // Both flags flip under startCallLock so a new start() can't interleave and have its
-      // reset overwritten.
-      synchronized(startCallLock) {
-        startCallAllowed.store(true)
-        startThreadComplete.set(true)
-      }
+      endCandidacy(helpers)
     }
   }
 
@@ -570,14 +559,14 @@ constructor(
     // node stays visible in getParticipants() instead of silently disappearing.
     val healer =
       try {
-        client.selfHealingKeepAlive(
+        client.recipeKeepAlive(
           leaseTtlSecs.seconds,
           resilience.lease,
           leaseListener = { event -> recordLeaseEvent(event, "Participation", clientId, logger) },
           rpc = closableRpc,
-        ) { lease ->
+        ) { lease, rpc ->
           needing(writeAccess) {
-            client.transaction(closableRpc) {
+            client.transaction(rpc) {
               If(path.doesNotExist)
               Then(path.setTo(clientId, putOption { withLeaseId(lease.id) }))
             }
@@ -603,10 +592,7 @@ constructor(
   // committed, and revoking the lease removes the key it would have written.
   private fun claimLeadership(): LeaseGrantResponse? =
     // Someone leads: wait for the deletion rather than spend a lease grant on a CAS that can't win
-    if (needing(readAccess) { client.isKeyPresent(leaderPath, closableRpc) } || leadershipComplete.get())
-      null
-    else
-      casForLeadership()
+    if (needing(readAccess) { client.isKeyPresent(leaderPath, closableRpc) }) null else casForLeadership()
 
   @Suppress("TooGenericExceptionCaught")
   private fun casForLeadership(): LeaseGrantResponse? {

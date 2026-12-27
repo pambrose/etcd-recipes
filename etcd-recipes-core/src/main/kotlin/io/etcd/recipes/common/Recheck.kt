@@ -57,7 +57,7 @@ internal fun recheckUntilAnswered(
       check()
       return
     } catch (e: Exception) {
-      if (e is DeadlinePassedException || e.isRpcEnded()) return // the waiter is on its way out
+      if (e.isWaitOver()) return // the waiter is on its way out
       attempt += 1
       if (attempt == 1) onFailure(e)
       val elapsed = start.elapsedNow()

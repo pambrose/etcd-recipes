@@ -51,17 +51,16 @@ class RpcScopeTests : StringSpec() {
   // Ends [rpcScope] once [call] is under way; what the call then failed with, and how long it took
   private fun endDuring(call: () -> Any): Throwable {
     rpcScope.reopen()
-    val outcome = AtomicReference<Result<Any>?>(null)
-    val worker = thread(isDaemon = true) { outcome.store(runCatching(call)) }
+    val outcome = inBackground(call)
     Thread.sleep(300)
-    withClue("the call was over before its scope ended: ${outcome.load()}") { outcome.load() shouldBe null }
+    withClue("the call was over before its scope ended") { outcome.isDone shouldBe false }
     val elapsed =
       measureTime {
         rpcScope.end()
-        worker.join(TimeUnit.SECONDS.toMillis(10))
+        outcome.get(10, TimeUnit.SECONDS)
       }
     withClue("the call outlived its scope by $elapsed") { elapsed shouldBeLessThan 2.seconds }
-    return outcome.load()!!.exceptionOrNull()!!
+    return outcome.get().exceptionOrNull()!!
   }
 
   init {

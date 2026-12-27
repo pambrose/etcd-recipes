@@ -20,7 +20,6 @@ package io.etcd.recipes.common
 
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.Lease
-import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.support.CloseableClient
 import io.grpc.Status
@@ -53,7 +52,7 @@ class KeepAliveReportingTests : StringSpec() {
       val client = mockk<Client> { every { leaseClient } returns lease }
       val stopped = CopyOnWriteArrayList<Throwable>()
 
-      client.keepAlive(mockk<LeaseGrantResponse> { every { id } returns 7L }) { stopped += it }
+      client.keepAlive(grantedLease(7L)) { stopped += it }
       val stream = observers.single()
 
       stream.onError(StatusRuntimeException(Status.UNAVAILABLE.withDescription("connection reset")))

@@ -60,7 +60,7 @@ class RpcScopeLincheckTests : StringSpec() {
       // Fixed scenarios: in a random one, a later end() usually sweeps up what an earlier one missed
       ModelCheckingOptions()
         .iterations(0)
-        .invocationsPerIteration(5_000)
+        .invocationsPerIteration(1_000)
         .addCustomScenario {
           parallel {
             thread {

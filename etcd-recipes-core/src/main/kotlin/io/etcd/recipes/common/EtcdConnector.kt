@@ -129,13 +129,15 @@ open class EtcdConnector(
    * with a short source [context], on this connector's notifier thread. Recipes call this
    * instead of appending to the exception list directly. It never blocks, so it is safe from
    * any thread, including jetcd's. A listener that throws is logged and dropped — never
-   * re-recorded — so notification cannot recurse.
+   * re-recorded — so notification cannot recurse. An RPC that [close] ended is no failure, and
+   * isn't recorded.
    */
   @Suppress("TooGenericExceptionCaught")
   protected fun recordException(
     context: String,
     throwable: Throwable,
   ) {
+    if (throwable.isRpcEnded()) return
     val list = exceptionList.value
     synchronized(list) {
       if (list.size >= MAX_RECORDED_EXCEPTIONS) {
@@ -240,6 +242,13 @@ open class EtcdConnector(
       goneForGood.clear()
       transitionTo(ConnectionState.CONNECTED)
     }
+  }
+
+  /** Undoes [close] for a reusable recipe's next start, which must hold what serializes its starts. */
+  internal fun reopen() {
+    closeCalled.store(false)
+    closableRpcs.reopen()
+    resetConnectionState()
   }
 
   /**

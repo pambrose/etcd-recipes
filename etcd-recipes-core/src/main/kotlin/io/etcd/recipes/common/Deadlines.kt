@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 // The shortest attempt a bounded call makes, even once its deadline has passed
 private val MIN_ATTEMPT = 1.milliseconds
@@ -73,6 +74,9 @@ internal class DeadlinePassedException(
   cause: Throwable,
 ) : EtcdRecipeRuntimeException("The deadline passed during an RPC", cause)
 
+/** Whether this only says that a wait is over: its deadline passed, or its recipe was closed, during an RPC. */
+internal fun Throwable.isWaitOver(): Boolean = this is DeadlinePassedException || isRpcEnded()
+
 /**
  * [call], an RPC on behalf of something bounded by [deadline], which gets what is left of its time
  * (at least [MIN_RPC]) instead of the whole budget of [rpc]. Throws [DeadlinePassedException] when
@@ -111,8 +115,7 @@ internal fun CountDownLatch.awaitUntil(deadline: ComparableTimeMark?): Boolean {
     await()
     return true
   }
-  val remaining = -deadline.elapsedNow() // negative elapsed = time still left
-  return await(remaining.inWholeNanoseconds, TimeUnit.NANOSECONDS) // doesn't wait when it's zero or less
+  return await(deadline.timeLeft().inWholeNanoseconds, TimeUnit.NANOSECONDS) // doesn't wait when it's zero
 }
 
 /** Sleeps [pause], but not past [deadline]. */
@@ -120,9 +123,13 @@ internal fun pauseWithin(
   pause: Duration,
   deadline: ComparableTimeMark?,
 ) {
-  val bounded = if (deadline == null) pause else minOf(pause, -deadline.elapsedNow())
+  val bounded = minOf(pause, deadline.timeLeft())
   if (bounded > Duration.ZERO) Thread.sleep(bounded.inWholeMilliseconds)
 }
+
+/** The deadline of a call that starts now and may take [timeout]; none when that is infinite. */
+internal fun deadlineIn(timeout: Duration): ComparableTimeMark? =
+  if (timeout.isInfinite()) null else TimeSource.Monotonic.markNow() + timeout
 
 /** Whether [deadline] (if any) has passed. */
 internal fun ComparableTimeMark?.hasPassed(): Boolean = this != null && hasPassedNow()

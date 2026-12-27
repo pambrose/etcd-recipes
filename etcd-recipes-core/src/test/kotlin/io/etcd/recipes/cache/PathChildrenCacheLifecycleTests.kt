@@ -31,6 +31,7 @@ import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.finishesWithin
+import io.etcd.recipes.common.inBackground
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.putValue
 import io.etcd.recipes.common.urls
@@ -50,7 +51,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicBoolean
-import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.seconds
 
@@ -260,21 +260,19 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
           val cache = PathChildrenCache(client, "$base/close-while-starting-$mode")
           val events = CopyOnWriteArrayList<PathChildrenCacheEvent>()
           cache.addListener { events += it }
-          val started = AtomicReference<Result<Any>?>(null)
-          thread(isDaemon = true) { started.store(runCatching { cache.start(mode) }) }
+          val started = inBackground { cache.start(mode) }
           pollUntil(10.seconds) { client.getOptions.isNotEmpty() } shouldBe true
-          val waited = AtomicReference<Result<Boolean>?>(null)
-          thread(isDaemon = true) { waited.store(runCatching { cache.waitOnStartComplete() }) }
+          val waited = inBackground { cache.waitOnStartComplete() }
           Thread.sleep(300) // let it park
 
           withClue("$mode: close() waited for the stuck start") {
             finishesWithin(10) { cache.close() } shouldBe true
           }
           withClue("$mode: start() or waitOnStartComplete() outlived close()") {
-            pollUntil(5.seconds) { waited.load() != null && started.load() != null } shouldBe true
+            pollUntil(5.seconds) { waited.isDone && started.isDone } shouldBe true
           }
-          waited.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
-          started.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+          waited.get().exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+          started.get().exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
           withClue("$mode: a cache closed while it started is watching") { client.watchOptions.shouldBeEmpty() }
           withClue("$mode: a cache closed before it loaded fired events") { events.shouldBeEmpty() }
           withClue("$mode: ending the start was recorded as a failure") { cache.exceptions.shouldBeEmpty() }
@@ -292,14 +290,13 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
         val events = CopyOnWriteArrayList<PathChildrenCacheEvent>()
         cache.addListener { events += it }
         cache.start(POST_INITIALIZED_EVENT, waitOnStartComplete = false)
-        val waited = AtomicReference<Result<Boolean>?>(null)
-        thread(isDaemon = true) { waited.store(runCatching { cache.waitOnStartComplete() }) }
+        val waited = inBackground { cache.waitOnStartComplete() }
         Thread.sleep(300) // let it park
         withClue("close() waited for a load that never ran") { finishesWithin(3) { cache.close() } shouldBe true }
         withClue("waitOnStartComplete() outlived close()") {
-          pollUntil(5.seconds) { waited.load() != null } shouldBe true
+          pollUntil(5.seconds) { waited.isDone } shouldBe true
         }
-        waited.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+        waited.get().exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
 
         busy.countDown() // the load runs after all
         pool.shutdown()
@@ -312,7 +309,8 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
     "close() doesn't wait for good for an INITIALIZED listener, nor leak the watch" {
       connectToEtcd(urls) { etcd ->
         val client = HookedClient(etcd)
-        val cache = PathChildrenCache(client, "$base/slow-initialized")
+        val pool = Executors.newSingleThreadExecutor { r -> Thread(r).apply { isDaemon = true } }
+        val cache = PathChildrenCache(client, "$base/slow-initialized", pool)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
         cache.addListener { event ->
@@ -325,7 +323,8 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
         entered.await(10, TimeUnit.SECONDS) shouldBe true
         withClue("close() waited for good for the listener") { finishesWithin(10) { cache.close() } shouldBe true }
         release.countDown() // the load goes on to its watch
-        Thread.sleep(1_000)
+        pool.shutdown()
+        pool.awaitTermination(10, TimeUnit.SECONDS) shouldBe true
         withClue("a closed cache is watching") { client.watchOptions.shouldBeEmpty() }
       }
     }
@@ -338,7 +337,7 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
         cache.addListener { event ->
           if (event.type == INITIALIZED) {
             entered.countDown()
-            Thread.sleep(1_000)
+            Thread.sleep(300)
             returned.store(true)
           }
         }
@@ -372,19 +371,17 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
             fail.await()
             throw denied()
           }
-          val started = AtomicReference<Result<Any>?>(null)
-          thread(isDaemon = true) { started.store(runCatching { cache.start() }) }
+          val started = inBackground { cache.start() }
           reading.await(10, TimeUnit.SECONDS) shouldBe true
-          val waited = AtomicReference<Result<Boolean>?>(null)
-          thread(isDaemon = true) { waited.store(runCatching { cache.waitOnStartComplete() }) }
+          val waited = inBackground { cache.waitOnStartComplete() }
           Thread.sleep(300) // let it park
           fail.countDown()
           withClue("waitOnStartComplete() stayed parked after the start it waited for failed") {
-            pollUntil(10.seconds) { waited.load() != null } shouldBe true
+            pollUntil(10.seconds) { waited.isDone } shouldBe true
           }
-          waited.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
-          pollUntil(10.seconds) { started.load() != null } shouldBe true
-          started.load()?.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+          waited.get().exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+          pollUntil(10.seconds) { started.isDone } shouldBe true
+          started.get().exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
 
           cache.start()
           etcd.putValue("$path/a", "1")

@@ -36,7 +36,7 @@ import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.doesExist
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.putOption
-import io.etcd.recipes.common.selfHealingKeepAlive
+import io.etcd.recipes.common.recipeKeepAlive
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -125,13 +125,13 @@ constructor(
     // CAS loss means the key unexpectedly exists, so ownership is not reclaimed.
     try {
       context.healer = withRecipeLoggingContext {
-        client.selfHealingKeepAlive(
+        client.recipeKeepAlive(
           leaseTtlSecs.seconds,
           resilience.lease,
           leaseListener = { event -> onLeaseEvent(context, event) },
           rpc = resilience.rpc,
-        ) { lease ->
-          client.transaction(resilience.rpc) {
+        ) { lease, rpc ->
+          client.transaction(rpc) {
             If(instancePath.doesNotExist)
             Then(instancePath.setTo(context.currentJson, putOption { withLeaseId(lease.id) }))
           }.isSucceeded

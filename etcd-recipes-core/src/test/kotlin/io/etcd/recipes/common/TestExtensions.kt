@@ -24,6 +24,7 @@ import org.junit.jupiter.api.Assertions.fail
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicInt
@@ -138,6 +139,13 @@ fun finishesWithin(
     done.countDown()
   }
   return done.await(seconds, TimeUnit.SECONDS)
+}
+
+/** Runs [block] on a daemon thread; the future completes with its outcome, never exceptionally. */
+fun <T> inBackground(block: () -> T): CompletableFuture<Result<T>> {
+  val outcome = CompletableFuture<Result<T>>()
+  thread(isDaemon = true) { outcome.complete(runCatching(block)) }
+  return outcome
 }
 
 /** A bounded [CountDownLatch.await]: fails, naming [what], if the latch is still closed after [timeout]. */

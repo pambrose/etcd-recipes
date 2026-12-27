@@ -25,6 +25,7 @@ import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.getChildCount
+import io.etcd.recipes.common.inBackground
 import io.etcd.recipes.common.isKeyPresent
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.putValue
@@ -39,7 +40,6 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -119,21 +119,19 @@ class BarrierInfrastructureFailureTests : StringSpec() {
     "a timed wait on a counted barrier returns close to its timeout when etcd is unreachable" {
       connectToEtcd(urls) { etcd ->
         val stages =
-          mapOf<String, (HookedClient, () -> Unit) -> Unit>(
-            "joining" to { client, cutOff -> client.beforeTxn.store(cutOff) },
-            "granting the lease" to { client, cutOff -> client.beforeLeaseGrant.store(cutOff) },
-            "registering" to { client, cutOff ->
-              client.beforeLeaseGrant.store { client.beforeTxn.store(cutOff) }
-            },
-            "checking" to { client, cutOff -> client.beforeGet.store(cutOff) },
-            "watching" to { client, cutOff -> client.afterWatch.store(cutOff) },
+          mapOf<String, (HookedClient) -> Unit>(
+            "joining" to { it.unreachableFrom(it.beforeTxn) },
+            "granting the lease" to { it.unreachableFrom(it.beforeLeaseGrant) },
+            "registering" to { it.beforeLeaseGrant.store { it.unreachableFrom(it.beforeTxn) } },
+            "checking" to { it.unreachableFrom(it.beforeGet) },
+            "watching" to { it.unreachableFrom(it.afterWatch) },
           )
-        stages.forEach { (stage, arrange) ->
+        stages.forEach { (stage, cutOff) ->
           val path = "$base/counted-unreachable-${stage.filter { it.isLetter() }}"
           etcd.deleteChildren(path)
           val client = HookedClient(etcd)
           DistributedBarrierWithCount(client, path, memberCount = 2).use { barrier ->
-            arrange(client) { client.isUnreachable.store(true) }
+            cutOff(client)
             var waited: Result<Boolean>? = null
             withClue("$stage: waitOnBarrier(500 ms) outlived its timeout") {
               finishesWithin(5) { waited = runCatching { barrier.waitOnBarrier(500.milliseconds) } } shouldBe true
@@ -201,42 +199,61 @@ class BarrierInfrastructureFailureTests : StringSpec() {
     "close() doesn't wait for a setBarrier() or removeBarrier() that is stuck on an unreachable etcd" {
       connectToEtcd(urls) { etcd ->
         val stages =
-          mapOf<String, (HookedClient, () -> Unit) -> Unit>(
-            "reading" to { client, cutOff -> client.beforeGet.store(cutOff) },
-            "granting the lease" to { client, cutOff -> client.beforeLeaseGrant.store(cutOff) },
-            "setting" to { client, cutOff -> client.beforeTxn.store(cutOff) },
-            "removing" to { client, cutOff -> client.beforeDelete.store(cutOff) },
+          mapOf<String, (HookedClient) -> CountDownLatch>(
+            "reading" to { it.unreachableFrom(it.beforeGet) },
+            "granting the lease" to { it.unreachableFrom(it.beforeLeaseGrant) },
+            "setting" to { it.unreachableFrom(it.beforeTxn) },
+            "removing" to { it.unreachableFrom(it.beforeDelete) },
           )
-        stages.forEach { (stage, arrange) ->
+        stages.forEach { (stage, cutOff) ->
           val path = "$base/close-while-${stage.filter { it.isLetter() }}"
           etcd.deleteKey(path)
           val client = HookedClient(etcd)
           val barrier = DistributedBarrier(client, path)
           if (stage == "removing") barrier.setBarrier() shouldBe true
-          val stuck = CountDownLatch(1)
-          arrange(client) {
-            client.isUnreachable.store(true)
-            stuck.countDown()
-          }
-          val outcome = AtomicReference<Result<Boolean>?>(null)
-          thread(isDaemon = true) {
-            outcome.store(runCatching { if (stage == "removing") barrier.removeBarrier() else barrier.setBarrier() })
-          }
+          val stuck = cutOff(client)
+          val outcome = inBackground { if (stage == "removing") barrier.removeBarrier() else barrier.setBarrier() }
           stuck.await(10, TimeUnit.SECONDS) shouldBe true
           Thread.sleep(200) // let the call go unanswered
           withClue("$stage: close() waited for the stuck call") {
             finishesWithin(10) { barrier.close() } shouldBe true
           }
           withClue("$stage: the stuck call outlived close()") {
-            pollUntil(5.seconds) { outcome.load() != null } shouldBe true
+            pollUntil(5.seconds) { outcome.isDone } shouldBe true
           }
-          withClue("$stage: the stuck call reported ${outcome.load()}") {
-            outcome.load()!!.exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
+          withClue("$stage: the stuck call reported ${outcome.get()}") {
+            outcome.get().exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
           }
           client.isUnreachable.store(false)
           withClue("$stage: the barrier outlived close()") {
             pollUntil(10.seconds) { !etcd.isKeyPresent(path) } shouldBe true
           }
+        }
+      }
+    }
+
+    "close() releases a waiter that is stuck on an unreachable etcd" {
+      connectToEtcd(urls) { etcd ->
+        val stages =
+          mapOf<String, (HookedClient) -> CountDownLatch>(
+            "starting" to { it.unreachableFrom(it.beforeGet) },
+            "watching" to { it.unreachableFrom(it.afterWatch) },
+          )
+        stages.forEach { (stage, cutOff) ->
+          val path = "$base/close-waiter-$stage"
+          etcd.putValue(path, "set")
+          val client = HookedClient(etcd)
+          val barrier = DistributedBarrier(client, path, waitOnMissingBarriers = false)
+          val stuck = cutOff(client)
+          val waited = inBackground { barrier.waitOnBarrier() }
+          stuck.await(10, TimeUnit.SECONDS) shouldBe true
+          Thread.sleep(200) // let the call go unanswered
+          withClue("$stage: close() waited for the stuck waiter") {
+            finishesWithin(10) { barrier.close() } shouldBe true
+          }
+          withClue("$stage: the waiter outlived close()") { pollUntil(5.seconds) { waited.isDone } shouldBe true }
+          withClue("$stage: the waiter ended with ${waited.get()}") { waited.get().getOrNull() shouldBe false }
+          etcd.deleteKey(path)
         }
       }
     }

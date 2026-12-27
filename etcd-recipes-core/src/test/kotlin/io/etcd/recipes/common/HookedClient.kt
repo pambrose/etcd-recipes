@@ -40,6 +40,7 @@ import io.grpc.StatusRuntimeException
 import io.grpc.stub.StreamObserver
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
@@ -101,11 +102,20 @@ class HookedClient(
    */
   val isUnreachable = AtomicBoolean(false)
 
-  /** The transactions, deletes, and lease calls made while [isUnreachable]. */
-  val unansweredCalls = CopyOnWriteArrayList<String>()
+  /** How many lease revokes were made while [isUnreachable]. */
+  val unansweredRevokes = AtomicInt(0)
 
-  private fun <T> unanswered(call: String): CompletableFuture<T>? =
-    if (isUnreachable.load()) CompletableFuture<T>().also { unansweredCalls += call } else null
+  /** Makes etcd unreachable from the call that next runs [hook], one of this client's; the latch opens then. */
+  fun unreachableFrom(hook: AtomicReference<(() -> Unit)?>): CountDownLatch {
+    val reached = CountDownLatch(1)
+    hook.store {
+      isUnreachable.store(true)
+      reached.countDown()
+    }
+    return reached
+  }
+
+  private fun <T> unanswered(): CompletableFuture<T>? = if (isUnreachable.load()) CompletableFuture() else null
 
   /**
    * When set, the next transaction's caller sees a failure at once, but the transaction itself
@@ -190,7 +200,7 @@ class HookedClient(
 
       override fun delete(key: ByteSequence): CompletableFuture<DeleteResponse> {
         beforeDelete.exchange(null)?.invoke()
-        return unanswered("delete") ?: delegate.kvClient.delete(key)
+        return unanswered() ?: delegate.kvClient.delete(key)
       }
     }
 
@@ -199,7 +209,7 @@ class HookedClient(
       override fun grant(ttl: Long): CompletableFuture<LeaseGrantResponse> {
         beforeLeaseGrant.exchange(null)?.invoke()
         if (hangLeaseGrants.load()) return CompletableFuture()
-        return unanswered("grant") ?: delegate.leaseClient.grant(ttl)
+        return unanswered() ?: delegate.leaseClient.grant(ttl)
       }
 
       // A lease healer's re-grant
@@ -207,17 +217,17 @@ class HookedClient(
         ttl: Long,
         timeout: Long,
         unit: TimeUnit,
-      ): CompletableFuture<LeaseGrantResponse> =
-        unanswered("heal grant") ?: delegate.leaseClient.grant(ttl, timeout, unit)
+      ): CompletableFuture<LeaseGrantResponse> = unanswered() ?: delegate.leaseClient.grant(ttl, timeout, unit)
 
       override fun keepAliveOnce(leaseId: Long): CompletableFuture<LeaseKeepAliveResponse> =
-        unanswered("keepAliveOnce") ?: delegate.leaseClient.keepAliveOnce(leaseId)
+        unanswered() ?: delegate.leaseClient.keepAliveOnce(leaseId)
 
       override fun revoke(leaseId: Long): CompletableFuture<LeaseRevokeResponse> =
         if (failLeaseRevokes.fetchAndDecrement() > 0) {
           refused("revoke refused", Status.UNAVAILABLE)
         } else {
-          unanswered("revoke") ?: delegate.leaseClient.revoke(leaseId)
+          unanswered<LeaseRevokeResponse>()?.also { unansweredRevokes.incrementAndFetch() }
+            ?: delegate.leaseClient.revoke(leaseId)
         }
 
       override fun keepAlive(
@@ -258,7 +268,6 @@ class HookedClient(
     @Suppress("ReturnCount")
     override fun commit(): CompletableFuture<TxnResponse> {
       txnCount.incrementAndFetch()
-      unanswered<TxnResponse>("txn")?.let { return it }
       kvFault<TxnResponse>()?.let { return it }
       if (refuseTxns.load()) return refused("write refused")
       if (deferNextTxn.compareAndSet(true, false)) {
