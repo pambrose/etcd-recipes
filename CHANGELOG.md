@@ -82,9 +82,9 @@ Waiting and recovery:
 - A lease that jetcd reports expired is renewed if etcd still holds it. The old check read its
   remaining time, which etcd rounds down, so a lease in its last second looked gone. When etcd
   doesn't answer, the healer asks again rather than granting a second lease.
-- `isKeyPresent` and the start of `waitOnBarrier` make a plain read, which is retried through a
-  brief outage. They used a transaction, which isn't. A timed `waitOnBarrier` returns close to
-  its timeout when etcd stops answering.
+- `isKeyPresent` and the start of `DistributedBarrier.waitOnBarrier` make a plain read, which is
+  retried through a brief outage. They used a transaction, which isn't. A timed
+  `DistributedBarrier.waitOnBarrier` returns close to its timeout when etcd stops answering.
 - A `LeaderLatch` whose next term failed to start left the election for good, and went on
   looking healthy. It now retries under its watch retry policy, and reports `SUSPENDED` until a
   term starts. It reports `LOST` if it does leave: the policy gave up, etcd refused it, or its
