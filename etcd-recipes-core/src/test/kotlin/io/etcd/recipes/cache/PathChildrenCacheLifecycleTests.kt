@@ -68,7 +68,8 @@ import kotlin.time.Duration.Companion.seconds
  * - an unprimed start watches from the moment it was called, so no later child is missed;
  * - `close()` returns when the start was rejected by its executor, and when there was none, and
  *   ends a start that is stuck on an unreachable etcd or that its executor never ran;
- * - `close()` gives an INITIALIZED listener a limited time to return;
+ * - `close()` gives an INITIALIZED listener a limited time to return, and no listener is called
+ *   after that;
  * - a start that fails releases the threads waiting for it.
  */
 class PathChildrenCacheLifecycleTests : StringSpec() {
@@ -319,6 +320,8 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
             release.await()
           }
         }
+        val nextSaw = CopyOnWriteArrayList<PathChildrenCacheEvent>()
+        cache.addListener { nextSaw += it }
         cache.start(POST_INITIALIZED_EVENT, waitOnStartComplete = false)
         entered.await(10, TimeUnit.SECONDS) shouldBe true
         withClue("close() waited for good for the listener") { finishesWithin(10) { cache.close() } shouldBe true }
@@ -326,6 +329,28 @@ class PathChildrenCacheLifecycleTests : StringSpec() {
         pool.shutdown()
         pool.awaitTermination(10, TimeUnit.SECONDS) shouldBe true
         withClue("a closed cache is watching") { client.watchOptions.shouldBeEmpty() }
+        withClue("a closed cache called its next listener") { nextSaw.shouldBeEmpty() }
+      }
+    }
+
+    "a typed cache that was closed calls none of its remaining listeners" {
+      connectToEtcd(urls) { client ->
+        val path = "$base/typed-close-in-listener"
+        client.deleteChildren(path)
+        val cache = TypedPathChildrenCache(client, path, IntCodec)
+        val closed = CountDownLatch(1)
+        val nextSaw = CopyOnWriteArrayList<TypedPathChildrenCacheEvent<Int>>()
+        cache.addListener {
+          cache.close()
+          closed.countDown()
+        }
+        cache.addListener { nextSaw += it }
+        cache.start()
+        client.putValue("$path/a", "1")
+        closed.await(10, TimeUnit.SECONDS) shouldBe true
+        Thread.sleep(300) // time for the next listener to run
+        withClue("a closed cache called its next listener") { nextSaw.shouldBeEmpty() }
+        client.deleteChildren(path)
       }
     }
 

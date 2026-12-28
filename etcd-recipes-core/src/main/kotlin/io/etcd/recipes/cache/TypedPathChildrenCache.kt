@@ -64,11 +64,11 @@ class TypedPathChildrenCache<T>(
   private val listeners: MutableList<TypedPathChildrenCacheListener<T>> = CopyOnWriteArrayList()
 
   // A single adapter on the underlying cache decodes each event and re-emits it to every
-  // typed listener, as the untyped cache does. An event whose own value can't be decoded is
-  // skipped, unless it is a removal; a snapshot child that can't be decoded is left out of
-  // INITIALIZED. Failures (decode errors and listener throws) are rethrown once every listener
-  // has run, the first carrying the rest as suppressed, so the underlying cache records them
-  // on untyped.exceptions.
+  // typed listener until the cache is closed, as the untyped cache does. An event whose own
+  // value can't be decoded is skipped, unless it is a removal; a snapshot child that can't be
+  // decoded is left out of INITIALIZED. Failures (decode errors and listener throws) are
+  // rethrown once every listener has run, the first carrying the rest as suppressed, so the
+  // underlying cache records them on untyped.exceptions.
   @Suppress("TooGenericExceptionCaught")
   private val adapter =
     PathChildrenCacheListener { event ->
@@ -91,7 +91,7 @@ class TypedPathChildrenCache<T>(
                   .getOrNull()
               }
         }
-      listeners.forEach { listener ->
+      listeners.asSequence().takeWhile { !untyped.isClosed }.forEach { listener ->
         try {
           listener.childEvent(typedEvent)
         } catch (e: Throwable) {

@@ -67,7 +67,7 @@ import kotlin.time.Duration.Companion.seconds
  * - an attempt that fails (not a lost CAS) is retried rather than leaving the election
  *   leaderless;
  * - `close()` ends the RPC in progress rather than wait for it when etcd is unreachable;
- * - a candidate that etcd refuses to let write reports LOST until a write is accepted;
+ * - a candidate that etcd refuses to let write reports LOST until a claim is accepted;
  * - `start()` can't hang: not on a single-thread executor, not on a closed client, and a
  *   rejected start leaves the selector closable;
  * - the leader-key watches (selector, observer, and flow) are anchored at the revision
@@ -99,6 +99,13 @@ class LeaderSelectorCandidacyTests : StringSpec() {
       }
     }
   }
+
+  // Waits until the standby on [client] has made its first two transactions: the registration, and
+  // the claim that tells it whether it could take over
+  private fun awaitStandingBy(client: HookedClient) =
+    withClue("the standby didn't register and make a claim") {
+      pollUntil(10.seconds) { client.txnCount.load() >= 2 } shouldBe true
+    }
 
   init {
     "close() waits for a term won through the leader-key watch" {
@@ -240,8 +247,7 @@ class LeaderSelectorCandidacyTests : StringSpec() {
         pollUntil(10.seconds) { a.isLeader } shouldBe true
         val client = HookedClient(etcd)
         val b = LeaderSelector(client, path, blockingLeader(releaseB), clientId = "retrying").start()
-        pollUntil(10.seconds) { LeaderSelector.getParticipants(etcd, path).any { it.clientId == "retrying" } } shouldBe
-          true
+        awaitStandingBy(client)
         // B's claim when A's key goes fails once, as during an etcd blip
         client.beforeTxn.store { throw StatusRuntimeException(Status.UNAVAILABLE.withDescription("leader changed")) }
         releaseA.countDown()
@@ -385,8 +391,10 @@ class LeaderSelectorCandidacyTests : StringSpec() {
         etcd.deleteChildren(path)
         whileLed(etcd, path) {
           val client = HookedClient(etcd)
-          client.beforeTxn.store { throw StatusRuntimeException(Status.UNAVAILABLE.withDescription("leader changed")) }
+          client.refuseTxns.store(true)
           LeaderSelector(client, path, LeaderSelectorListenerAdapter(), clientId = "listed").start().use {
+            awaitStandingBy(client) // its registration has failed, and so has its claim
+            client.refuseTxns.store(false)
             withClue("a brief failure left the participant out for good") {
               pollUntil(15.seconds) {
                 LeaderSelector.getParticipants(etcd, path).any { it.clientId == "listed" }
@@ -411,9 +419,7 @@ class LeaderSelectorCandidacyTests : StringSpec() {
         val b = LeaderSelector(client, path, blockingLeader(release), clientId = "next")
         b.addConnectionStateListener { new, _ -> states += new }
         b.start()
-        pollUntil(10.seconds) {
-          LeaderSelector.getParticipants(etcd, path).any { it.clientId == "next" }
-        } shouldBe true
+        awaitStandingBy(client)
         client.beforeTxn.store {
           throw StatusRuntimeException(Status.NOT_FOUND.withDescription("etcdserver: requested lease not found"))
         }

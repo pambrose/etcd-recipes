@@ -188,9 +188,12 @@ constructor(
   private var interruptible = false // guarded by interruptLock
   private var interruptedByStepDown = false // likewise
 
-  // What reportLost() is told etcd refuses this candidate
+  // What reportLost() is told etcd refuses this candidate: reading the leader key, or writing it
   private val readAccess = Any()
   private val writeAccess = Any()
+
+  // Whether etcd accepted the last claim to the leader key, won or lost. Only the candidacy uses it.
+  private var claimAccepted = false
 
   init {
     require(electionPath.isNotEmpty()) { "Election path cannot be empty" }
@@ -214,21 +217,7 @@ constructor(
     synchronized(startCallLock) {
       if (!startCallAllowed.load())
         throw EtcdRecipeRuntimeException("Previous call to start() not complete")
-
-      // Re-create the internal executor if a previous close() shut it down,
-      // so the instance can be re-used across start()/close() cycles.
-      if (userExecutor == null && (executor as ExecutorService).isShutdown)
-        executor = Executors.newSingleThreadExecutor()
-
-      terminateWatch.set(false)
-      terminateKeepAlive.set(false)
-      leadershipComplete.set(false)
-      startThreadComplete.set(false)
-      startCalled.store(true)
-      electedLeader.store(false)
-      startCallAllowed.store(false)
-      attemptSignals.clear()
-      reopen()
+      resetForStart()
     }
 
     val watchReady = CompletableFuture<Unit>()
@@ -244,6 +233,27 @@ constructor(
       throw startFailure(e)
     }
     return this
+  }
+
+  // Holds the monitor, as close() does, so that a close() is over before this or comes after it. In
+  // the middle of this, it could end up waiting for the new candidacy without having ended it. The
+  // last candidacy is over, so a close() that has the monitor isn't waiting for that.
+  @Synchronized
+  private fun resetForStart() {
+    // Re-create the internal executor if a previous close() shut it down,
+    // so the instance can be re-used across start()/close() cycles.
+    if (userExecutor == null && (executor as ExecutorService).isShutdown)
+      executor = Executors.newSingleThreadExecutor()
+
+    terminateWatch.set(false)
+    terminateKeepAlive.set(false)
+    leadershipComplete.set(false)
+    startThreadComplete.set(false)
+    startCalled.store(true)
+    electedLeader.store(false)
+    startCallAllowed.store(false)
+    attemptSignals.clear()
+    reopen()
   }
 
   private fun startFailure(e: Throwable): Throwable =
@@ -340,8 +350,8 @@ constructor(
   }
 
   // Stays registered as a participant until the candidacy ends. If that fails, returns the wait
-  // before another try: without one, this candidate would run but not be listed, and one that
-  // etcd refused would stay LOST after it was granted access, until it next ran for leader.
+  // before another try: without one, this candidate would run but not be listed. It could still
+  // lead, so this says nothing about its health.
   @Suppress("TooGenericExceptionCaught")
   private fun participateOnce(backoff: AttemptBackoff): Duration? =
     try {
@@ -367,8 +377,8 @@ constructor(
   }
 
   // Reports this candidate LOST for as long as etcd refuses the [access] that [call] needs: its
-  // streams may be fine, but it can't take part in the election. The refused attempt is still
-  // retried, so the candidate recovers once it is granted that access.
+  // streams may be fine, but it can't lead. The refused attempt is still retried, so the candidate
+  // recovers once it is granted that access.
   @Suppress("TooGenericExceptionCaught")
   private inline fun <T> needing(
     access: Any,
@@ -398,6 +408,7 @@ constructor(
     try {
       val backoff = AttemptBackoff()
       var lease: LeaseGrantResponse? = null
+      claimAccepted = false
       signalAttempt()
       while (lease == null && awaitAttemptSignal(backoff.delay)) {
         lease = attemptOnce(backoff)
@@ -565,11 +576,9 @@ constructor(
           leaseListener = { event -> recordLeaseEvent(event, "Participation", clientId, logger) },
           rpc = closableRpc,
         ) { lease, rpc ->
-          needing(writeAccess) {
-            client.transaction(rpc) {
-              If(path.doesNotExist)
-              Then(path.setTo(clientId, putOption { withLeaseId(lease.id) }))
-            }
+          client.transaction(rpc) {
+            If(path.doesNotExist)
+            Then(path.setTo(clientId, putOption { withLeaseId(lease.id) }))
           }.isSucceeded
         }
       } catch (e: EstablishDeclinedException) {
@@ -590,14 +599,19 @@ constructor(
   // another candidate leads (no lease is left behind). Throws when the attempt failed rather
   // than lost, after revoking its lease: a transaction whose outcome is unknown may have
   // committed, and revoking the lease removes the key it would have written.
-  private fun claimLeadership(): LeaseGrantResponse? =
-    // Someone leads: wait for the deletion rather than spend a lease grant on a CAS that can't win
-    if (needing(readAccess) { client.isKeyPresent(leaderPath, closableRpc) }) null else casForLeadership()
+  private fun claimLeadership(): LeaseGrantResponse? {
+    val isLed = needing(readAccess) { client.isKeyPresent(leaderPath, closableRpc) }
+    // Someone leads: wait for the deletion rather than spend a lease grant on a CAS that can't win.
+    // But first make one claim that etcd accepts. It checks the permissions of a transaction whose
+    // guard fails too, so a standby that couldn't take over learns that now.
+    return if (isLed && claimAccepted) null else casForLeadership()
+  }
 
   @Suppress("TooGenericExceptionCaught")
   private fun casForLeadership(): LeaseGrantResponse? {
     // Create unique token to avoid collision from clients with same id
     val uniqueToken = ElectionPaths.leaderToken(clientId)
+    claimAccepted = false
     val granted = client.leaseGrant(leaseTtlSecs.seconds, closableRpc)
     val won =
       try {
@@ -611,6 +625,7 @@ constructor(
         client.leaseRevoke(granted, resilience.rpc)
         throw e
       }
+    claimAccepted = true
     if (!won) {
       // Lost the CAS: revoke the lease so it does not linger in etcd until its TTL.
       client.leaseRevoke(granted, resilience.rpc)

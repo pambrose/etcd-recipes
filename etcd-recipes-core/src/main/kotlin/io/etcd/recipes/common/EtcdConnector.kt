@@ -244,7 +244,12 @@ open class EtcdConnector(
     }
   }
 
-  /** Undoes [close] for a reusable recipe's next start, which must hold what serializes its starts. */
+  /**
+   * Undoes [close] for a reusable recipe's next start, which must hold what serializes its starts.
+   * It holds the monitor, as [close] does while it closes this, so that neither undoes half of the
+   * other. A start with state of its own to reset, which [doClose] sets, must do so under it too.
+   */
+  @Synchronized
   internal fun reopen() {
     closeCalled.store(false)
     closableRpcs.reopen()
@@ -293,13 +298,18 @@ open class EtcdConnector(
    * For a recipe built from other recipes: mirrors [inner]'s recorded failures and connection
    * state into this connector, including a LOST that is permanent, until [inner] itself reports
    * that it is over. Returns the handle that stops forwarding (call it when [inner] is retired).
+   * It also ends a permanent LOST of [inner]'s, which nothing else would, and leaves it to the
+   * recipe to report the state it is in without [inner].
    */
   protected fun forwardHealthOf(inner: EtcdConnector): () -> Unit {
+    var retired = false // guarded by transitionLock
     val exceptionListener = BackgroundExceptionListener { context, throwable -> recordException(context, throwable) }
     val stateListener =
       ConnectionStateListener { newState, _ ->
         val forGood = newState == ConnectionState.LOST && inner.isLostForGood
         synchronized(transitionLock) {
+          // One that was still queued on inner's notifier when it was retired
+          if (retired) return@ConnectionStateListener
           // inner reports nothing else while it is lost for good, so this ends that loss
           if (!forGood) goneForGood.removeIf { it === inner }
           transitionTo(newState, forGood, inner)
@@ -310,6 +320,10 @@ open class EtcdConnector(
     return {
       inner.removeBackgroundExceptionListener(exceptionListener)
       inner.removeConnectionStateListener(stateListener)
+      synchronized(transitionLock) {
+        retired = true
+        goneForGood.removeIf { it === inner }
+      }
     }
   }
 
@@ -405,7 +419,8 @@ open class EtcdConnector(
   // Template-method close: idempotency is enforced here so subclasses cannot
   // forget to guard against double-close. Subclasses override doClose() for
   // their cleanup. The monitor preserves mutual exclusion with their @Synchronized
-  // methods. Ending the RPCs comes before it: a method stuck in one may hold it.
+  // methods. Ending the RPCs comes before it: a method stuck in one may hold it. It is repeated
+  // under it, since a reusable recipe may have started again in between (see reopen).
   final override fun close() {
     closableRpcs.end()
     closeOnce()
@@ -414,6 +429,7 @@ open class EtcdConnector(
   @Synchronized
   private fun closeOnce() {
     if (!closeCalled.compareAndSet(false, true)) return
+    closableRpcs.end()
     try {
       doClose()
     } finally {

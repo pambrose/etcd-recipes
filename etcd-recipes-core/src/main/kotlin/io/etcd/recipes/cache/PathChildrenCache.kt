@@ -277,9 +277,10 @@ class PathChildrenCache
     fireChildEvent(event)
   }
 
+  // Calls no more listeners once the cache is closed: close() waits only so long for the one running
   @Suppress("TooGenericExceptionCaught")
   private fun fireChildEvent(event: PathChildrenCacheEvent) {
-    listeners.forEach { listener ->
+    listeners.asSequence().takeWhile { !isClosed }.forEach { listener ->
       try {
         listener.childEvent(event)
       } catch (e: Throwable) {

@@ -26,8 +26,10 @@ callers now need Kotlin 2.4 or newer.
 - `LeaderLatch.start()` no longer gives up when etcd is unreachable: it returns, and the latch
   joins the election once etcd is back. When etcd refuses the latch (it has no permission on the
   election path, say), `start()` returns too, and the latch reports `LOST`.
-- A `LeaderSelector`, or a `LeaderLatch`, whose role may read the election path but not write it
-  reports `LOST`, where it used to look healthy.
+- A `LeaderSelector`, or a `LeaderLatch`, whose role may read the election path but not write its
+  leader key reports `LOST`, where it used to look healthy.
+- A `PathChildrenCache` that is closed while it delivers an event, by a listener say, no longer
+  gives that event to the listeners that haven't had it yet.
 - `close()` ends a `DistributedBarrier.setBarrier()` or `removeBarrier()`, or a
   `PathChildrenCache.start()`, that is waiting for etcd on another thread. That call throws
   `EtcdRecipeRuntimeException`. An ended `removeBarrier()` may still have removed the barrier,
@@ -99,7 +101,8 @@ Waiting and recovery:
   `setBarrier()` or `removeBarrier()`, and of a `PathChildrenCache`'s `start()`, in any mode. The
   ended call throws. `close()` used to wait for it, about two and a half minutes with the default
   retries. A `PathChildrenCache` listener still handling `INITIALIZED` holds up `close()` for at
-  most five seconds. A thread in `DistributedBarrier.waitOnBarrier` is released, and the wait
+  most five seconds, and no listener is called after that. A thread in
+  `DistributedBarrier.waitOnBarrier` is released, and the wait
   returns false, even while it is waiting for etcd to answer.
 - Closing a recipe ends the re-creation of its key after a lost lease, and a `PathChildrenCache`'s
   re-read after a compaction, when etcd isn't answering. `close()` could wait five seconds for
@@ -134,15 +137,19 @@ Leader election:
   down interrupts the leader's thread, and an interrupt that arrived while the term was
   already cleaning up skipped the signal `close()` waits for. A `LeaderLatch` that hit this
   stopped running for leader. 0.13.0 is affected.
+- `LeaderSelector.close()` could also hang when another thread called it just as a selector that
+  had finished its term was started again. It then waited for the new term without ending it.
 - While etcd is unreachable, `LeaderSelector.close()` ends the call in progress, where it used to
   sit out its retries for up to two and a half minutes. What is left is revoking its leases, each
   limited to its TTL. `LeaderLatch.close()` interrupts a term that is still starting, and its
   `closeJoinTimeout` now covers closing the term's selector.
-- A `LeaderSelector` whose role may read the election path but not write it can never lead, yet it
-  looked healthy. It now reports `LOST`, also while another candidate leads. It keeps trying, at
-  the pace of its watch retry policy, and recovers once it may write.
+- A `LeaderSelector` whose role may read the election path but not write its leader key can never
+  lead, yet it looked healthy. It now reports `LOST`, also while another candidate leads. It keeps
+  trying, at the pace of its watch retry policy, and recovers once it may write that key. To find
+  out, a candidate that starts while another leads makes one claim, which etcd turns down.
 - A `LeaderSelector` whose registration as a participant failed, even briefly, never appeared in
-  `getParticipants`. The registration is now retried.
+  `getParticipants`. The registration is now retried. One that etcd refuses is recorded in
+  `exceptions` but doesn't make the selector `LOST`, since an unlisted candidate can still lead.
 
 ### Changed (dependencies)
 

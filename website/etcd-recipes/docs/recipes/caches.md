@@ -173,7 +173,8 @@ convenience form — `buildInitial = true` maps to `BUILD_INITIAL_CACHE`, `false
 
 `INITIALIZED` fires before the watch starts, so it precedes every child event, and every
 listener receives the same snapshot. An `INITIALIZED` listener may call `rebuild()`,
-`clear()`, or `close()`.
+`clear()`, or `close()`. Once the cache is closed, no further listener is called, not even for an
+event that others have already received.
 
 !!! warning "`NORMAL` does not start with what is already there"
 

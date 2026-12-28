@@ -72,10 +72,12 @@ participation lease run on internal threads. That has three consequences worth k
   out during an etcd blip) is retried, paced by the watch `RetryPolicy`, instead of
   leaving the election leaderless until someone else happens to run.
 
-A candidate whose role may read the election path but not write it can't lead. It reports `LOST`,
-even as a standby while another candidate leads, and keeps trying at the pace of the watch
-`RetryPolicy`, so it is back in the running soon after the role is fixed. (If the role may not
-read the path either, `start()` throws.)
+A candidate whose role may read the election path but not write its leader key
+(`<electionPath>/LEADER`) can't lead. It reports `LOST`, even as a standby while another candidate
+leads, and keeps trying at the pace of the watch `RetryPolicy`, so it is back in the running soon
+after the role is fixed. (If the role may not read the path either, `start()` throws.) A role that
+may write the leader key but not `<electionPath>/participants` can lead, and looks healthy. It just
+isn't listed as a participant, and each refused registration shows up in `exceptions`.
 
 There are two constructors and they are the same constructor. The Kotlin one takes the
 callbacks as lambdas (`takeLeadershipBlock` / `relinquishLeadershipBlock`) and wraps them
@@ -227,8 +229,8 @@ includes the first one: `start()` doesn't throw, and the latch joins the electio
 back. Meanwhile each failure is recorded in `exceptions` and `connectionState` is `SUSPENDED`.
 If a bounded policy gives up, the latch is out of the election for good and reports `LOST`. So it
 is, at once, when no retry could succeed: etcd refuses it (it may not read the election path, say),
-or the client is closed. A latch that may read the path but not write it reports `LOST` as well,
-but stays in the election, and can lead once it may write.
+or the client is closed. A latch that may read the path but not write its leader key reports `LOST`
+as well, but stays in the election, and can lead once it may write that key.
 
 `close()` waits up to `closeJoinTimeout` (30 seconds by default) for the worker to finish
 before interrupting it. A term that is still starting is interrupted right away. Java sets it
