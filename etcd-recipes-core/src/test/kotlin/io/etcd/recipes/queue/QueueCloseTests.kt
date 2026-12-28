@@ -24,6 +24,7 @@ import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.awaitOrFail
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
+import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.urls
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
@@ -36,7 +37,8 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * `close()` releases a `DistributedQueue` consumer parked on an empty queue, the way it
  * releases barrier waiters. The take fails instead of parking until an item arrives, and
- * an item that arrives later is not deleted and handed to the closed instance.
+ * an item that arrives later is not deleted and handed to the closed instance. An enqueue that is
+ * under way when `close()` is called goes on, without holding it up.
  */
 class QueueCloseTests : StringSpec() {
   private val base = "/queue/${javaClass.simpleName}"
@@ -83,6 +85,21 @@ class QueueCloseTests : StringSpec() {
 
     "close() wakes a bounded poll parked on an empty queue" {
       closeWakesParkedTake("poll") { it.poll(60.seconds) }
+    }
+
+    "close() neither waits for a priority queue's enqueue in progress nor fails it" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/priority-enqueue"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        val queue = DistributedPriorityQueue(client, path, 0.seconds)
+        var closed = false
+        client.beforeTxn.store { closed = finishesWithin(5) { queue.close() } }
+        queue.enqueue("item", 1)
+        withClue("close() waited for the enqueue") { closed shouldBe true }
+        DistributedPriorityQueue(etcd, path, 0.seconds).use { it.tryDequeue()?.asString shouldBe "item" }
+        etcd.deleteChildren(path)
+      }
     }
   }
 }

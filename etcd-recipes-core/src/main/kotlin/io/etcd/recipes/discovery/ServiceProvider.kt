@@ -21,7 +21,6 @@ package io.etcd.recipes.discovery
 import io.etcd.jetcd.Client
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeException
-import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.appendToPath
 import io.etcd.recipes.common.asString
@@ -59,10 +58,6 @@ class ServiceProvider
     // Direct path to the service's instances (no path doubling — mirrors ServiceCache).
     private val instancesPath: String = namesPath.appendToPath(serviceName)
 
-    // Owned, lazily-started cache; non-null only between start() and doClose(). Plain var
-    // guarded by @Synchronized start()/doClose(), matching ServiceCache's `watcher` style.
-    private var cache: ServiceCache? = null
-
     // Ejected instances, keyed by ServiceInstance value-equality (id is not stable).
     private val down = ConcurrentHashMap<ServiceInstance, DownEntry>()
 
@@ -74,30 +69,45 @@ class ServiceProvider
       require(errorThreshold > 0) { "errorThreshold must be > 0" }
     }
 
-    /** Opens the owned watch-backed cache so subsequent reads are in-memory. One-shot. */
-    @Synchronized
+    // Owned, and started by start(). Its failures and connection state are reported as the
+    // provider's own: an abandoned watch means getInstance() serves a list that is no longer updating.
+    private val cache = ServiceCache(client, namesPath, serviceName, resilience).also { forwardHealthOf(it) }
+
+    /**
+     * Opens the owned watch-backed cache so subsequent reads are in-memory. One-shot, but one that
+     * failed can be tried again. A [close] while this waits for etcd ends it with an
+     * [io.etcd.recipes.common.EtcdRecipeRuntimeException].
+     */
     fun start(): ServiceProvider {
-      if (startCalled.load()) throw EtcdRecipeRuntimeException("start() already called")
-      checkCloseNotCalled()
-      // Report the owned cache's failures and connection state as the provider's own: an
-      // abandoned watch means getInstance() serves a list that is no longer updating.
-      cache = ServiceCache(client, namesPath, serviceName, resilience).also { forwardHealthOf(it) }.start()
+      // Not under this provider's monitor, which close() needs in order to end it. The cache's own
+      // start() turns down a second start, and one after close().
+      cache.start()
       startCalled.store(true)
       startThreadComplete.set(true)
       return this
     }
 
     /**
-     * All registered instances, disabled ones included: cache-backed once [start]ed, a direct GET otherwise. Either
-     * way, an entry that doesn't decode is skipped and recorded in [exceptions].
+     * All registered instances, disabled ones included: cache-backed once [start]ed (and none once
+     * closed after that), a direct GET otherwise. Either way, an entry that doesn't decode is
+     * skipped and recorded in [exceptions].
      */
     fun getAllInstances(): List<ServiceInstance> =
-      if (startCalled.load())
-        cache?.instances ?: emptyList()
-      else
-        client.getChildren(instancesPath, rpc = resilience.rpc).mapNotNull { (key, value) ->
-          decodeInstanceOrNull(key, value.asString) { recordException(it) }
+      when {
+        !startCalled.load() -> {
+          client.getChildren(instancesPath, rpc = resilience.rpc).mapNotNull { (key, value) ->
+            decodeInstanceOrNull(key, value.asString) { recordException(it) }
+          }
         }
+
+        isClosed -> {
+          emptyList()
+        }
+
+        else -> {
+          cache.instances
+        }
+      }
 
     /**
      * Selects one available instance via the configured [strategy]: one that is
@@ -151,11 +161,8 @@ class ServiceProvider
       (downUntil == null || downUntil.hasPassedNow()) &&
         (firstErrorAt == null || (firstErrorAt + downPeriod).hasPassedNow())
 
-    @Synchronized
     override fun doClose() {
-      // No checkStartCalled(): an un-started provider must close as a no-op.
-      cache?.close()
-      cache = null
+      cache.close() // a no-op if it was never started
       down.clear()
     }
 

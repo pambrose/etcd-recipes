@@ -22,9 +22,11 @@ package io.etcd.recipes.common
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
+import io.etcd.jetcd.lease.LeaseRevokeResponse
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.jetcd.support.Observers
 import io.github.oshai.kotlinlogging.KotlinLogging
+import java.util.concurrent.CompletableFuture
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.DurationUnit
@@ -85,15 +87,36 @@ fun Client.leaseGrant(
  * The operation timeout applies so cleanup paths cannot park forever, and so does the lease's
  * TTL: past that, a lease nobody renews is gone anyway.
  */
-@Suppress("TooGenericExceptionCaught")
 @JvmOverloads
 fun Client.leaseRevoke(
   lease: LeaseGrantResponse,
   rpc: RpcResilience = RpcResilience.DEFAULT,
-) {
-  try {
-    awaitRpc(rpc.forCleanup(lease.ttl.seconds), "leaseRevoke(${lease.id})", leaseClient.revoke(lease.id))
-  } catch (e: Throwable) {
-    logger.debug(e) { "leaseRevoke(${lease.id}) failed; lease will expire on TTL" }
+) = beginLeaseRevoke(lease, rpc).await()
+
+/**
+ * Sends the revoke of [leaseRevoke], and leaves the wait for its answer to the caller. One that
+ * fails is retried during that wait if [retryPolicy] says so, but not once the lease would have
+ * expired.
+ */
+@Suppress("TooGenericExceptionCaught")
+internal fun Client.beginLeaseRevoke(
+  lease: LeaseGrantResponse,
+  rpc: RpcResilience,
+  retryPolicy: RetryPolicy = RetryPolicy.never,
+): PendingClose {
+  val cleanupRpc = rpc.withBudget(retryPolicy).forCleanup(lease.ttl.seconds)
+  val revoke = { leaseClient.revoke(lease.id) }
+  var sent: CompletableFuture<LeaseRevokeResponse>? =
+    try {
+      revoke()
+    } catch (e: Exception) {
+      CompletableFuture.failedFuture(e)
+    }
+  return PendingClose {
+    try {
+      retryRpc(cleanupRpc, "leaseRevoke(${lease.id})") { sent?.also { sent = null } ?: revoke() }
+    } catch (e: Throwable) {
+      logger.debug(e) { "leaseRevoke(${lease.id}) failed; lease will expire on TTL" }
+    }
   }
 }

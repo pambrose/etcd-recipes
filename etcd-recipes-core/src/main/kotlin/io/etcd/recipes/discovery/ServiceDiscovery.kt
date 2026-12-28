@@ -133,29 +133,30 @@ constructor(
     receiver: ServiceProvider.() -> T,
   ): T = serviceProvider(serviceName, strategy, errorThreshold, downPeriod).use { it.receiver() }
 
-  /** The names of the services with at least one registered instance, each once, in key order. */
-  @Synchronized
+  /**
+   * The names of the services with at least one registered instance, each once, in key order. As
+   * with the other queries, a [close] while it waits for etcd ends it with an
+   * [io.etcd.recipes.common.EtcdRecipeRuntimeException].
+   */
   fun queryForNames(): List<String> {
     checkCloseNotCalled()
     val trailingNamesPath = namesPath.ensureSuffix("/")
     // Instance keys are <namesPath>/<serviceName>/<id>
     return client
-      .getChildrenKeys(namesPath, rpc = resilience.rpc)
+      .getChildrenKeys(namesPath, rpc = closableRpc)
       .map { it.removePrefix(trailingNamesPath).substringBefore('/') }
       .distinct()
   }
 
   /** The instances registered under [name]; an entry that doesn't decode is skipped and recorded. */
-  @Synchronized
   fun queryForInstances(name: String): List<ServiceInstance> {
     checkCloseNotCalled()
-    return client.getChildren(namesPath.appendToPath(name), rpc = resilience.rpc).mapNotNull { (key, value) ->
+    return client.getChildren(namesPath.appendToPath(name), rpc = closableRpc).mapNotNull { (key, value) ->
       decodeInstanceOrNull(key, value.asString) { recordException(it) }
     }
   }
 
   /** The instance [id] of service [name]. Throws [EtcdRecipeException] when it is absent or doesn't decode. */
-  @Synchronized
   @Throws(EtcdRecipeException::class)
   fun queryForInstance(
     name: String,
@@ -163,7 +164,7 @@ constructor(
   ): ServiceInstance {
     checkCloseNotCalled()
     val path = namesPath.appendToPath("$name/$id")
-    val json = client.getValue(path, resilience.rpc)?.asString
+    val json = client.getValue(path, closableRpc)?.asString
       ?: throw EtcdRecipeException("ServiceInstance $path not present")
     return try {
       ServiceInstance.toObject(json)

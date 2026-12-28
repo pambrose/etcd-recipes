@@ -22,11 +22,12 @@ import io.etcd.jetcd.Client
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.jetcd.support.Observers
+import io.etcd.recipes.common.PendingClose
 import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.awaitRpc
+import io.etcd.recipes.common.beginLeaseRevoke
 import io.etcd.recipes.common.isLeaseNotFound
 import io.etcd.recipes.common.leaseGrant
-import io.etcd.recipes.common.retryRpc
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.io.Closeable
 import kotlin.concurrent.atomics.AtomicBoolean
@@ -54,7 +55,7 @@ private val logger = KotlinLogging.logger {}
  * threads (no blocking revoke RPC there).
  *
  * [grantRpc] is the budget for the grant alone: an acquisition's deadline bounds that, but not
- * the release of a hold it won, which gets all of [rpc] however long ago that deadline was.
+ * the release of a hold it won, which gets the retries of [rpc] however long ago that deadline was.
  */
 internal class AcquisitionLease(
   private val client: Client,
@@ -115,19 +116,16 @@ internal class AcquisitionLease(
   /**
    * Stops renewal and revokes the lease, which deletes its entry (a release, or the abort of a
    * wait). The revoke is retried on retriable failures: one lost revoke would otherwise leave the
-   * entry blocking every successor until the lease's TTL runs out. Failures are logged, not
-   * thrown, since the lease still expires on its own.
+   * entry blocking every successor until the lease's TTL runs out. It is given up after that TTL.
+   * Failures are logged, not thrown, since the lease still expires on its own.
    */
-  @Suppress("TooGenericExceptionCaught")
-  override fun close() {
-    if (closed.compareAndSet(false, true)) {
-      registration.close()
-      try {
-        retryRpc(rpc, "leaseRevoke(${lease.id})") { client.leaseClient.revoke(lease.id) }
-      } catch (e: Exception) {
-        logger.debug(e) { "leaseRevoke(${lease.id}) failed; the lease will expire on its TTL" }
-      }
-    }
+  override fun close() = beginClose().await()
+
+  /** [close], up to the wait for etcd to answer the revoke. */
+  fun beginClose(): PendingClose {
+    if (!closed.compareAndSet(false, true)) return PendingClose.DONE
+    registration.close()
+    return client.beginLeaseRevoke(lease, rpc, rpc.retryPolicy)
   }
 
   /**

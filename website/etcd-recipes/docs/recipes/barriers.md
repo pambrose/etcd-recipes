@@ -224,7 +224,8 @@ of the timeout, whether etcd is unreachable or the other members just haven't ar
     out, so a member that gave up stops counting toward the barrier instead of lingering as
     a phantom participant that can never arrive. `close()` also unblocks a thread parked in
     `waitOnBarrier()` rather than leaving it there forever — a wait cancelled that way
-    returns `false`, the same as a timeout.
+    returns `false`, the same as a timeout. It gives up all of the instance's waiting keys at
+    once, and when etcd doesn't answer it waits for that no longer than `leaseTtlSecs`.
 
     The waiting key's lease self-heals while a member is parked, so a partition shorter than
     the caller's patience does not silently drop that member out of the count.

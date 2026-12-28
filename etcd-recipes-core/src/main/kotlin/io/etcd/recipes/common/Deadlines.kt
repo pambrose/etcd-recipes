@@ -30,7 +30,8 @@ private val TIMEOUT_SLACK = 1.milliseconds
 /**
  * This RPC budget for a call bounded by [deadline] (`tryLock`, `tryAcquire`, a queue's `poll`):
  * no attempt outlives the deadline, except that each gets at least [minAttempt], and no retry
- * starts after it. Unchanged when [deadline] is null (an unbounded call).
+ * starts after it. Any earlier deadline still holds. Unchanged when [deadline] is null (an
+ * unbounded call).
  *
  * Not for a write whose outcome matters once it is sent, such as a queue's take: cut short, it
  * may still commit with nobody left to receive the item.
@@ -46,7 +47,7 @@ internal fun RpcResilience.within(
     // Asked at the start of each attempt: a retry, or a later call under this budget, has less time
     // than the first. The RPC engine waits in whole milliseconds; the slack keeps an attempt that
     // times out from ending a hair before the deadline.
-    attemptLimit = { (-deadline.elapsedNow() + TIMEOUT_SLACK).coerceAtLeast(minAttempt) },
+    attemptLimit = { minOf(attemptTimeout, (-deadline.elapsedNow() + TIMEOUT_SLACK).coerceAtLeast(minAttempt)) },
   )
 }
 
@@ -54,12 +55,12 @@ internal fun RpcResilience.within(
 internal fun RpcResilience.until(scope: RpcScope): RpcResilience = withBudget(scope = scope)
 
 /**
- * This RPC budget for a call that gives up something bound to a lease of [ttl] that is no longer
- * renewed. etcd does that by itself once the lease expires, so no attempt waits longer. The call
- * is in no [RpcScope]: that one ended may be the reason for it.
+ * This RPC budget for giving up something bound to a lease of [ttl] that is no longer renewed. etcd
+ * does that by itself once the lease expires, so nothing under this budget (a retry, a second call)
+ * goes on for longer than [ttl] from now. Its calls are in no [RpcScope]: that one ended may be the
+ * reason for them.
  */
-internal fun RpcResilience.forCleanup(ttl: Duration): RpcResilience =
-  withBudget(attemptLimit = { minOf(attemptTimeout, ttl) }, scope = null)
+internal fun RpcResilience.forCleanup(ttl: Duration): RpcResilience = within(deadlineIn(ttl)).withBudget(scope = null)
 
 /** This config with its RPC budget bounded by [deadline]; see [RpcResilience.within]. */
 internal fun ResilienceConfig.within(deadline: ComparableTimeMark?): ResilienceConfig =

@@ -99,6 +99,28 @@ class DeadlinesTests : StringSpec() {
       elapsed shouldBeLessThan 3.seconds
     }
 
+    "a cleanup budget covers all of the cleanup, its retries and later calls included" {
+      val retried =
+        measureTime {
+          val rpc = RpcResilience.DEFAULT.forCleanup(1.seconds)
+          runCatching { retryRpc(rpc, "retried") { CompletableFuture<String>() } }
+        }
+      withClue("the retries went on for $retried after a 1 s lease was gone") { retried shouldBeLessThan 2.seconds }
+
+      val twoCalls =
+        measureTime {
+          val rpc = RpcResilience.DEFAULT.forCleanup(1.seconds)
+          repeat(2) { runCatching { awaitRpc(rpc, "call", CompletableFuture<String>()) } }
+        }
+      withClue("two calls took $twoCalls to give up a 1 s lease") { twoCalls shouldBeLessThan 1_800.milliseconds }
+    }
+
+    "a budget with a second deadline keeps the first" {
+      val rpc = RpcResilience.DEFAULT.within(deadlineIn(300.milliseconds)).within(deadlineIn(5.seconds))
+      val elapsed = measureTime { runCatching { awaitRpc(rpc, "call", CompletableFuture<String>()) } }
+      elapsed shouldBeLessThan 3.seconds
+    }
+
     "no deadline leaves the budget alone" {
       (RpcResilience.DEFAULT.within(null) === RpcResilience.DEFAULT) shouldBe true
     }

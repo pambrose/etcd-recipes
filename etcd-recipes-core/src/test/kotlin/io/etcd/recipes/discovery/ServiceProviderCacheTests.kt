@@ -18,10 +18,17 @@
 
 package io.etcd.recipes.discovery
 
+import io.etcd.recipes.common.EtcdRecipeRuntimeException
+import io.etcd.recipes.common.HookedClient
+import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RetryPolicy
+import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.urls
+import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
@@ -79,6 +86,29 @@ class ServiceProviderCacheTests : StringSpec() {
               (1..6).map { getInstance().jsonPayload }.contains(target.jsonPayload)
             } shouldBe true
           }
+        }
+      }
+    }
+
+    "a start that fails can be tried again, and a started provider can't be started twice" {
+      connectToEtcd(urls) { etcd ->
+        etcd.deleteChildren(path)
+        withServiceDiscovery(etcd, path) {
+          registerService(ServiceInstance(name, "solo"))
+          val client = HookedClient(etcd)
+          val resilience = ResilienceConfig(rpc = RpcResilience(RetryPolicy.never))
+          val provider = ServiceProvider(client, "$path/names", name, resilience = resilience)
+          client.refuseKvCalls.store(1) // etcd is unreachable as the service boots
+          shouldThrow<EtcdRecipeRuntimeException> { provider.start() }
+          provider.getAllInstances().size shouldBe 1 // still read directly
+          provider.start()
+          provider.getAllInstances().size shouldBe 1
+          shouldThrow<EtcdRecipeRuntimeException> { provider.start() }
+          provider.close()
+          withClue("a closed provider still serves its last instances") {
+            provider.getAllInstances() shouldBe emptyList()
+          }
+          shouldThrow<EtcdRecipeRuntimeException> { provider.start() }
         }
       }
     }

@@ -75,7 +75,10 @@ class NodeCache<T>
 
     override val exceptionContext get() = "NodeCache[$key]"
 
-    /** Snapshots the key and starts the watch. One-shot; throws if called twice or after close. */
+    /**
+     * Snapshots the key and starts the watch. One-shot; throws if called twice or after close. A
+     * [close] while this waits for etcd ends it with an [EtcdRecipeRuntimeException].
+     */
     @Synchronized
     @Suppress("TooGenericExceptionCaught")
     fun start(): NodeCache<T> {
@@ -155,7 +158,7 @@ class NodeCache<T>
     // where it reports the gap's change as an event, since no watch event ever will.
     private fun reconcile(emitEvents: Boolean): Long {
       val start = TimeSource.Monotonic.markNow()
-      val resp = client.getResponse(key, rpc = resilience.rpc)
+      val resp = client.getResponse(key, rpc = closableRpc)
       val previous = latestBytes
       val current = resp.kvs.firstOrNull()?.value
       latestBytes = current

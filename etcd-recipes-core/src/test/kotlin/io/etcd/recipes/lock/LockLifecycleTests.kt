@@ -27,6 +27,7 @@ import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.getChildrenKeys
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.inBackground
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.urls
 import io.grpc.Status
@@ -55,6 +56,7 @@ import kotlin.time.Duration.Companion.seconds
  * - `lock`/`acquire` declare `InterruptedException` for Java;
  * - a `tryLock`/`tryAcquire` deadline bounds its RPCs too;
  * - a release survives one failed revoke, even after a `tryAcquire` deadline has passed;
+ * - a release waits for an unreachable etcd no longer than the hold's lease could last;
  * - `close()` that lands just as `lock()` queues in etcd still aborts it;
  * - a read-write lock never admits an acquisition whose own entry has already expired.
  */
@@ -262,6 +264,52 @@ class LockLifecycleTests : StringSpec() {
         }
         semaphore.close()
         rwLock.close()
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "a release gives up once the hold's lease would have expired, and stops renewing it at once" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/release-in-outage"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        val mutex = DistributedMutex(client, "$path/mutex", leaseTtlSecs = 3)
+        val rwLock = DistributedReadWriteLock(client, "$path/rw", leaseTtlSecs = 3)
+        val semaphore = DistributedSemaphore(client, "$path/semaphore", 1, leaseTtlSecs = 3)
+        val held =
+          mapOf<String, Triple<String, () -> Unit, () -> Boolean>>(
+            "mutex" to Triple("$path/mutex", { mutex.lock() }, { mutex.unlock() }),
+            "write lock" to Triple("$path/rw", { rwLock.writeLock.lock() }, { rwLock.writeLock.unlock() }),
+            "permit" to Triple("$path/semaphore/holders", { semaphore.acquire() }, { semaphore.release() }),
+          )
+        val outage = CountDownLatch(1)
+        val acquired = CountDownLatch(held.size)
+        val released =
+          held.mapValues { (_, hold) ->
+            inBackground {
+              hold.second()
+              acquired.countDown()
+              outage.await()
+              hold.third()
+            }
+          }
+        acquired.await(10, TimeUnit.SECONDS) shouldBe true
+        client.isUnreachable.store(true)
+        outage.countDown()
+        // etcd drops each entry with its lease: at most 3 s, and its own delay, after the last renewal
+        held.forEach { (name, hold) ->
+          withClue("the $name's lease was still renewed after its release") {
+            pollUntil(5_500.milliseconds) { leasedUnder(etcd, hold.first).isEmpty() } shouldBe true
+          }
+        }
+        released.forEach { (name, outcome) ->
+          withClue("the $name's release went on after its lease was gone") {
+            pollUntil(3.seconds) { outcome.isDone } shouldBe true
+          }
+          outcome.get().getOrNull() shouldBe true
+        }
+        client.isUnreachable.store(false)
+        listOf(mutex, rwLock, semaphore).forEach { it.close() }
         etcd.deleteChildren(path)
       }
     }

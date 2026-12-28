@@ -225,8 +225,8 @@ an in-memory read.
     --8<-- "java/website/discovery/DiscoverySnippets.java:cache"
     ```
 
-`start()` is one-shot: calling it twice throws `EtcdRecipeRuntimeException`, and `close()` on
-an un-started cache is a no-op. Register
+`start()` is one-shot: calling it twice throws `EtcdRecipeRuntimeException`, though one that
+failed can be tried again. `close()` on an un-started cache is a no-op. Register
 listeners first — the initial snapshot does not replay through `addListenerForChanges`, so
 a listener added afterwards only sees changes from that point on. Read `instances` for the
 current set; use the listener for the deltas.
@@ -307,7 +307,8 @@ nothing is registered or because everything is disabled or ejected. It does not 
 Use the direct mode for a one-off lookup in a script or a startup path. Use the cache-backed
 mode for anything that selects an instance per request — a GET per outbound call turns etcd
 into a hard dependency of your request path, which is exactly what a discovery cache exists
-to prevent. `start()` is one-shot, and `close()` on an un-started provider is a clean no-op.
+to prevent. `start()` is one-shot, though one that failed can be tried again, and `close()` on an
+un-started provider is a clean no-op.
 A started provider reports its cache's health as its own: if the cache's watch is
 abandoned, the provider's `connectionState` goes `LOST`, `isHealthy()` turns false, and the
 failure reaches its `exceptions` as it happens.

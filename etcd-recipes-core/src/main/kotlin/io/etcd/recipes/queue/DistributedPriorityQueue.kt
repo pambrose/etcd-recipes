@@ -67,6 +67,9 @@ class DistributedPriorityQueue
 
   override val exceptionContext get() = "DistributedPriorityQueue[$queuePath]"
 
+  // Serializes this instance's enqueues, and guards lastWriteTime. Not the instance's monitor, which
+  // close() needs: it would wait for an enqueue that etcd isn't answering.
+  private val enqueueLock = Any()
   private var lastWriteTime = TimeSource.Monotonic.markNow()
 
   fun enqueue(
@@ -135,7 +138,7 @@ class DistributedPriorityQueue
     prefix: String,
     value: ByteSequence,
   ) {
-    synchronized(this) {
+    synchronized(enqueueLock) {
       val elapsed = lastWriteTime.elapsedNow()
       if (elapsed < minimumWaitTime) {
         sleep(minimumWaitTime - elapsed)
@@ -146,8 +149,8 @@ class DistributedPriorityQueue
       // different instances can compute the same sequence number and one loses the
       // CAS. That is ordinary contention, not an error: re-read getLastChild for a
       // fresh sequence number and a fresh header revision, then retry — mirroring
-      // dequeue()'s retry-on-CAS-conflict loop. synchronized(this) only serializes
-      // writers within this JVM; cross-instance correctness comes from this retry.
+      // dequeue()'s retry-on-CAS-conflict loop. enqueueLock only serializes this
+      // instance's writers; cross-instance correctness comes from this retry.
       repeat(MAX_ENQUEUE_ATTEMPTS) { attempt ->
         val resp = client.getLastChild(prefix, SortTarget.KEY, resilience.rpc)
         val kvs = resp.kvs
@@ -185,8 +188,7 @@ class DistributedPriorityQueue
 
     // Upper bound on optimistic-CAS retries before surfacing failure. Each round
     // guarantees forward progress (one same-priority producer always wins), so this
-    // only trips under pathological sustained contention; bounded rather than
-    // unbounded so a stuck enqueue cannot hold the instance monitor against close().
+    // only trips under pathological sustained contention.
     private const val MAX_ENQUEUE_ATTEMPTS = 50
   }
 }

@@ -28,6 +28,7 @@ import io.etcd.recipes.common.LeaseEvent
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.asString
+import io.etcd.recipes.common.closeTogether
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.getChildCount
 import io.etcd.recipes.common.getOption
@@ -205,7 +206,7 @@ constructor(
 
   private fun releaseHold(data: PermitData): Boolean {
     resilience.metrics.recordLockHold(semaphorePath, data.acquiredAt.elapsedNow())
-    data.lease.close() // revoke (retried) deletes the entry, waking waiters
+    data.lease.close() // the revoke deletes the entry, waking waiters
     return true
   }
 
@@ -479,13 +480,13 @@ constructor(
         attempt.wake.load()?.countDown()
       }
     }
-    while (true) {
-      val data =
+    val lost =
+      generateSequence {
         lostPermits.atomically {
           holds.pollFirst()?.also { lostPermits.record(it.owner, it) }
-        } ?: break
-      data.lease.close()
-    }
+        }
+      }.toList()
+    lost.closeTogether(::recordException) { data -> data.lease.beginClose() }
     lostListeners.clear()
   }
 

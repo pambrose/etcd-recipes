@@ -130,8 +130,11 @@ class SelfHealingKeepAlive internal constructor(
     synchronized(lock) { registration = register(granted) }
   }
 
-  override fun close() {
-    if (!closed.compareAndSet(false, true)) return
+  override fun close() = beginClose().await()
+
+  /** [close], up to the wait for etcd to answer the lease's revoke. */
+  internal fun beginClose(): PendingClose {
+    if (!closed.compareAndSet(false, true)) return PendingClose.DONE
     healRpcs.end()
     synchronized(lock) {
       pendingAttempt?.cancel(false)
@@ -147,7 +150,7 @@ class SelfHealingKeepAlive internal constructor(
     } catch (e: InterruptedException) {
       Thread.currentThread().interrupt()
     }
-    lease?.let { client.leaseRevoke(it, rpc) }
+    return lease?.let { client.beginLeaseRevoke(it, rpc) } ?: PendingClose.DONE
   }
 
   private fun register(granted: LeaseGrantResponse): CloseableClient =

@@ -185,8 +185,13 @@ writes, the initial grant and the revokes of a self-healing lease (`selfHealingK
 takes the budget as its `rpc` parameter; a heal's RPCs use `healOperationTimeout`),
 and `ServiceDiscovery`'s queries and the caches it hands out. So a recipe configured with
 a short `operationTimeout` reports an unreachable etcd on that timescale, rather than
-after the default budget's retries. Except in the lock recipes, a revoke is also limited to its
-lease's TTL: past that, etcd has dropped the lease by itself.
+after the default budget's retries. Giving up a lease (closing a recipe, releasing a lock) is also
+limited to that lease's TTL: past that, etcd has dropped the lease by itself. A recipe that holds
+several leases gives them up at the same time.
+
+Closing a recipe doesn't wait for its RPCs on other threads. A `start()`, a registration, or a
+`ServiceDiscovery` query that is still waiting for etcd ends at once, by throwing
+`EtcdRecipeRuntimeException` (`registerService()` throws its usual `EtcdRecipeException`).
 
 ## Watch recovery
 

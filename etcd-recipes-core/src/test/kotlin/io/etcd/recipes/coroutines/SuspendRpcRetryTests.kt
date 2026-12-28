@@ -18,18 +18,28 @@
 
 package io.etcd.recipes.coroutines
 
+import io.etcd.jetcd.Client
+import io.etcd.jetcd.Lease
 import io.etcd.jetcd.common.exception.ErrorCode
 import io.etcd.jetcd.common.exception.EtcdException
 import io.etcd.jetcd.common.exception.EtcdExceptionFactory
+import io.etcd.jetcd.lease.LeaseRevokeResponse
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.RetryPolicy
 import io.etcd.recipes.common.RpcResilience
+import io.etcd.recipes.common.grantedLease
 import io.kotest.assertions.throwables.shouldThrow
+import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
+import io.kotest.matchers.comparables.shouldBeLessThan
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import java.util.concurrent.CompletableFuture
 import kotlin.concurrent.atomics.AtomicInt
@@ -43,12 +53,21 @@ import kotlin.time.Duration.Companion.seconds
  * RpcRetryTests. Virtual time via runTest: backoff delays and operation timeouts
  * cost no wall-clock. No etcd needed.
  */
+@OptIn(ExperimentalCoroutinesApi::class) // currentTime
 class SuspendRpcRetryTests : StringSpec() {
   private fun unavailable() = EtcdExceptionFactory.newEtcdException(ErrorCode.UNAVAILABLE, "etcd unavailable")
 
   private fun quick() = RpcResilience(RetryPolicy.bounded(maxAttempts = 5, delay = 10.milliseconds), 5.seconds)
 
   init {
+    "a suspending lease revoke doesn't outwait the lease either" {
+      runTest {
+        val lease = mockk<Lease> { every { revoke(any()) } returns CompletableFuture<LeaseRevokeResponse>() }
+        mockk<Client> { every { leaseClient } returns lease }.awaitLeaseRevoke(grantedLease(1L))
+        withClue("a revoke of a 2 s lease waited $currentTime ms") { currentTime shouldBeLessThan 2_500L }
+      }
+    }
+
     "retries retriable failures until success" {
       runTest {
         val calls = AtomicInt(0)

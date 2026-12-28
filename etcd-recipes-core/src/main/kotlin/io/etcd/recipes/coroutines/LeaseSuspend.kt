@@ -19,9 +19,11 @@ package io.etcd.recipes.coroutines
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.recipes.common.RpcResilience
+import io.etcd.recipes.common.forCleanup
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.DurationUnit
 
 private val logger = KotlinLogging.logger {}
@@ -39,8 +41,8 @@ suspend fun Client.awaitLeaseGrant(
 /**
  * Suspending twin of `leaseRevoke`: best-effort, failures are logged and swallowed
  * (callers use this on cleanup paths where a secondary failure would mask the
- * original problem; the TTL bounds resource retention if the revoke fails) — but
- * cancellation always propagates.
+ * original problem; the TTL bounds resource retention if the revoke fails, and how
+ * long this waits for etcd to answer) — but cancellation always propagates.
  */
 @Suppress("TooGenericExceptionCaught")
 suspend fun Client.awaitLeaseRevoke(
@@ -48,7 +50,7 @@ suspend fun Client.awaitLeaseRevoke(
   rpc: RpcResilience = RpcResilience.DEFAULT,
 ) {
   try {
-    suspendAwaitRpc(rpc, "leaseRevoke(${lease.id})", leaseClient.revoke(lease.id))
+    suspendAwaitRpc(rpc.forCleanup(lease.ttl.seconds), "leaseRevoke(${lease.id})", leaseClient.revoke(lease.id))
   } catch (e: CancellationException) {
     throw e
   } catch (e: Throwable) {

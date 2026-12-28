@@ -27,6 +27,7 @@ import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.getValue
+import io.etcd.recipes.common.isRpcEnded
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.watcher
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -86,7 +87,8 @@ constructor(
 
   /**
    * Starts observing. Throws [EtcdRecipeRuntimeException] when etcd can't be reached; the
-   * observer is then still unstarted, so this can be tried again. Otherwise one-shot.
+   * observer is then still unstarted, so this can be tried again. Otherwise one-shot. A [close]
+   * while this waits for etcd ends it the same way.
    */
   @Synchronized
   fun start(): LeaderObserver {
@@ -95,7 +97,7 @@ constructor(
     // Seed the snapshot: a listener registered before start() reads currentLeader; only
     // CHANGES (PUT/DELETE) fire callbacks, so no synthetic take/relinquish is emitted. The
     // watch starts just past the seed read, so a hand-off during setup is still delivered.
-    val seed = client.getResponse(leaderKey, rpc = resilience.rpc)
+    val seed = client.getResponse(leaderKey, rpc = closableRpc)
     currentLeaderRef.store(seed.kvs.firstOrNull()?.value?.asString?.let { ElectionPaths.stripLeaderClientId(it) })
     watcher =
       withRecipeLoggingContext {
@@ -121,7 +123,7 @@ constructor(
   }
 
   private fun readLeader(): String? =
-    client.getValue(leaderKey, resilience.rpc)?.asString?.let { ElectionPaths.stripLeaderClientId(it) }
+    client.getValue(leaderKey, closableRpc)?.asString?.let { ElectionPaths.stripLeaderClientId(it) }
 
   // A listener that throws from onError must not keep the others from hearing about it
   private fun notifyError(
@@ -175,6 +177,7 @@ constructor(
             try {
               readLeader()
             } catch (e: Throwable) {
+              if (e.isRpcEnded()) return // closed meanwhile
               logger.error(e) { "Re-reading $leaderKey after watch recovery failed" }
               recordException(e)
               listeners.forEach { listener -> notifyError(listener, e) }

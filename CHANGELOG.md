@@ -30,10 +30,12 @@ callers now need Kotlin 2.4 or newer.
   leader key reports `LOST`, where it used to look healthy.
 - A `PathChildrenCache` that is closed while it delivers an event, by a listener say, no longer
   gives that event to the listeners that haven't had it yet.
-- `close()` ends a `DistributedBarrier.setBarrier()` or `removeBarrier()`, or a
-  `PathChildrenCache.start()`, that is waiting for etcd on another thread. That call throws
-  `EtcdRecipeRuntimeException`. An ended `removeBarrier()` may still have removed the barrier,
-  like one that timed out.
+- `close()` ends some calls that are waiting for etcd on another thread, rather than wait for
+  them: `DistributedBarrier.setBarrier()` and `removeBarrier()`, registering or updating a
+  service, `ServiceDiscovery`'s queries, and the `start()` of a cache, `ServiceProvider`,
+  `TransientKeyValue`, or `LeaderObserver`. That call throws `EtcdRecipeRuntimeException`
+  (`registerService()`, its usual `EtcdRecipeException`). An ended `removeBarrier()` or
+  `updateService()` may still have taken effect, like one that timed out.
 - `PathChildrenCache.start(NORMAL)` makes one small read, so it now throws when etcd can't be
   reached. The cache can then be started again.
 - A `TypedPathChildrenCache` listener now receives a `CHILD_REMOVED` event with null `data`
@@ -97,19 +99,23 @@ Waiting and recovery:
   and register, where the timeout used to start only after that. A brief failure while it does
   so is retried; it used to fail the wait. When etcd stops answering, the call returns within
   about two seconds of its timeout.
-- While etcd is unreachable, `close()` ends the call in progress of a `DistributedBarrier`'s
-  `setBarrier()` or `removeBarrier()`, and of a `PathChildrenCache`'s `start()`, in any mode. The
-  ended call throws. `close()` used to wait for it, about two and a half minutes with the default
-  retries. A `PathChildrenCache` listener still handling `INITIALIZED` holds up `close()` for at
-  most five seconds, and no listener is called after that. A thread in
-  `DistributedBarrier.waitOnBarrier` is released, and the wait
-  returns false, even while it is waiting for etcd to answer.
-- Closing a recipe ends the re-creation of its key after a lost lease, and a `PathChildrenCache`'s
-  re-read after a compaction, when etcd isn't answering. `close()` could wait five seconds for
-  each.
-- Except in the lock recipes, revoking a lease that etcd doesn't answer for is given up after the
-  lease's TTL, when it would have expired anyway. Closing a recipe that holds a lease used to wait
-  30 seconds for it.
+- While etcd is unreachable, `close()` no longer waits for the recipe's call in progress on
+  another thread, which took about two and a half minutes with the default retries. It ends the
+  call, which then throws: `DistributedBarrier.setBarrier()` and `removeBarrier()`, registering
+  or updating a service, `ServiceDiscovery`'s queries, and the `start()` of `PathChildrenCache`
+  (in any mode), `NodeCache`, `ServiceCache`, `ServiceProvider`, `TransientKeyValue`, and
+  `LeaderObserver`. A thread in `DistributedBarrier.waitOnBarrier` is released, and the wait
+  returns false, even while it is waiting for etcd to answer. A
+  `DistributedPriorityQueue.enqueue` goes on without holding up `close()`.
+- A `PathChildrenCache` listener still handling `INITIALIZED` holds up `close()` for at most five
+  seconds, and no listener is called after that.
+- Closing a recipe ends the re-creation of its key after a lost lease, and a cache's re-read after
+  a compaction, when etcd isn't answering. `close()` could wait five seconds for each.
+- Giving up a lease that etcd doesn't answer for takes no longer than the lease's TTL, when it
+  would have expired anyway. Closing a recipe that holds a lease used to wait 30 seconds for it,
+  and releasing a lock or a permit took minutes. A recipe that holds several (a
+  registry's services, a counted barrier's waiters, a lock's readers, a semaphore's permits)
+  gives them up at the same time, where `close()` used to wait for each in turn.
 - A `LeaderLatch` whose next term failed to start left the election for good, and went on
   looking healthy. It now retries under its watch retry policy, and reports `SUSPENDED` until a
   term starts. It reports `LOST` if it does leave: the policy gave up, etcd refused it, or its
@@ -125,6 +131,7 @@ Caches, discovery, and flows:
   cache can be closed or started again; `close()` used to hang.
 - `NodeCache` and `PathChildrenCache` can be closed without having been started, which also
   frees the latter's executor.
+- Queries on one `ServiceDiscovery` no longer wait for one another.
 - `ServiceDiscovery` reports its registrations' health as its own: a lease that couldn't be
   healed never showed in its `connectionState`, `isHealthy()`, or `exceptions`. The `LOST` it
   then reports ends when that service is registered again or unregistered.

@@ -101,6 +101,7 @@ constructor(
   /**
    * Publishes the key and returns once it is published. A failure throws
    * [EtcdRecipeRuntimeException] and leaves the instance unstarted, so `start()` can be retried.
+   * So does a [close] while this waits for etcd, but for good.
    */
   @Suppress("TooGenericExceptionCaught")
   @Synchronized
@@ -119,7 +120,7 @@ constructor(
             leaseTtlSecs.seconds,
             resilience.lease,
             leaseListener = { event -> onLeaseEvent(event) },
-            rpc = resilience.rpc,
+            rpc = closableRpc,
           ) { lease, rpc ->
             client.putValue(keyPath, keyValue, putOption { withLeaseId(lease.id) }, rpc)
             true

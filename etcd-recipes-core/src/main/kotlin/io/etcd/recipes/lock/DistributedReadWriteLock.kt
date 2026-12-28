@@ -28,6 +28,7 @@ import io.etcd.recipes.common.LeaseEvent
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.asString
+import io.etcd.recipes.common.closeTogether
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.getChildrenKeys
 import io.etcd.recipes.common.getOption
@@ -216,7 +217,7 @@ constructor(
     // The hold is over: a fatal event for its lease from now on is stale
     data.attempt.phase.store(Phase.DEAD)
     resilience.metrics.recordLockHold(lockPath, data.acquiredAt.elapsedNow())
-    data.lease.close() // revoke (retried) deletes the entry, waking successors
+    data.lease.close() // the revoke deletes the entry, waking successors
   }
 
   @Suppress(
@@ -493,7 +494,7 @@ constructor(
         attempt.wake.load()?.countDown()
       }
     }
-    [readHolds, writeHolds].forEach { holds -> holds.loseAll { data -> data.lease.close() } }
+    (readHolds.loseAll() + writeHolds.loseAll()).closeTogether(::recordException) { data -> data.lease.beginClose() }
     readLostListeners.clear()
     writeLostListeners.clear()
   }

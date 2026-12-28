@@ -36,6 +36,7 @@ import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeException
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.MIN_RPC
+import io.etcd.recipes.common.PendingClose
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.SelfHealingKeepAlive
@@ -44,6 +45,7 @@ import io.etcd.recipes.common.WatchRecoveryListener
 import io.etcd.recipes.common.appendToPath
 import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.asString
+import io.etcd.recipes.common.closeTogether
 import io.etcd.recipes.common.deadlineIn
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.deleteOp
@@ -110,8 +112,8 @@ constructor(
 
   // Cancellation hooks of the in-flight waitOnBarrier calls, so close() can unblock
   // every waiting thread (not just the latest) instead of leaving them parked. Each
-  // hook marks its wait cancelled and releases that waiter's keep-alive and key.
-  private val activeWaiters = ConcurrentHashMap.newKeySet<() -> Unit>()
+  // hook marks its wait cancelled and begins to release that waiter's keep-alive and key.
+  private val activeWaiters = ConcurrentHashMap.newKeySet<() -> PendingClose>()
 
   init {
     require(barrierPath.isNotEmpty()) { "Barrier path cannot be empty" }
@@ -242,21 +244,26 @@ constructor(
     val myWaitingPath = roundPath(round).appendToPath(uniqueToken)
     val waitingPrefix = roundPath(round).ensureSuffix("/")
 
-    fun closeKeepAlive() {
+    fun beginCloseKeepAlive(): PendingClose {
       // Atomically claim the keep-alive client so it is closed exactly once across the
       // waiter / watch-dispatcher / close() threads: whoever exchanges the non-null ref
       // is the unique closer. Driving idempotency off the exchange (rather than a
       // check-then-act on keepAliveClosed) also closes the leak where a close() that
       // arrived before the client was assigned would flip keepAliveClosed and strand
       // the just-created client. keepAliveClosed stays purely the wait/signal flag.
-      keepAliveLease.exchange(null)?.let { kac ->
-        kac.close()
-        // Only matters when the revoke failed, and then only until the lease expires
-        val cleanupRpc = resilience.rpc.within(deadline, MIN_RPC).forCleanup(leaseTtlSecs.seconds)
-        val _ = runCatching { client.deleteKey(myWaitingPath, cleanupRpc) }
+      val revoke = keepAliveLease.exchange(null)?.beginClose()
+      val deleteRpc = resilience.rpc.within(deadline, MIN_RPC).forCleanup(leaseTtlSecs.seconds)
+      return PendingClose {
+        if (revoke != null) {
+          revoke.await()
+          // Only matters when the revoke failed, and then only until the lease expires
+          val _ = runCatching { client.deleteKey(myWaitingPath, deleteRpc) }
+        }
+        keepAliveClosed.set(true)
       }
-      keepAliveClosed.set(true)
     }
+
+    fun closeKeepAlive() = beginCloseKeepAlive().await()
 
     fun checkWaiterCount() {
       when {
@@ -292,14 +299,14 @@ constructor(
     }
 
     // Register a cancellation hook so close() can unblock this waiter.
-    val cancelWait: () -> Unit = {
+    val cancelWait: () -> PendingClose = {
       cancelled.set(true)
-      closeKeepAlive()
+      beginCloseKeepAlive()
     }
     activeWaiters += cancelWait
     // close() sets closeCalled before doClose() runs the registered hooks, so a close()
     // that slipped in after the check above but before this registration is seen here.
-    if (closeCalled.load()) cancelWait()
+    if (closeCalled.load()) cancelWait().await()
 
     try {
       // The waiting key is bound to a self-healing lease: if it expires while the
@@ -448,7 +455,7 @@ constructor(
   }
 
   override fun doClose() {
-    activeWaiters.forEach { cancelWait -> cancelWait() }
+    activeWaiters.toList().closeTogether(::recordException) { cancelWait -> cancelWait() }
   }
 
   companion object {
