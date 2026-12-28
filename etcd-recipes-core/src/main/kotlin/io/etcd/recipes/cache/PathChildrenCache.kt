@@ -35,6 +35,7 @@ import io.etcd.recipes.cache.PathChildrenCacheEvent.Type.CHILD_UPDATED
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.WatchRecoveryListener
 import io.etcd.recipes.common.asPair
@@ -52,6 +53,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 @JvmOverloads
@@ -77,9 +79,10 @@ class PathChildrenCache
   // strips by trailingPath.length). One field keeps all three sites in lockstep.
   private val trailingPath = cachePath.ensureSuffix("/")
 
-  // Written by the start worker (primed modes) or start() itself, read by doClose().
-  @Volatile
-  private var watcher: Watch.Watcher? = null
+  // Set up by the start worker (primed modes) or start() itself, unless doClose() got here first.
+  // Its own lock, since doClose() waits for that worker while holding the monitor.
+  private val watcherLock = Any()
+  private var watcher: Watch.Watcher? = null // guarded by watcherLock
   private val cacheMap: ConcurrentMap<String, ByteSequence> = newConcurrentMap()
   private val listeners: MutableList<PathChildrenCacheListener> = CopyOnWriteArrayList()
   private val recoveryListeners: MutableList<WatchRecoveryListener> = CopyOnWriteArrayList()
@@ -97,9 +100,7 @@ class PathChildrenCache
 
   // One start(): what waitOnStartComplete() waits for. Each has its own, since a start that
   // failed can be followed by another, which a waiter of the first must not mistake for it.
-  private class StartAttempt(
-    val isPrimed: Boolean,
-  ) {
+  private class StartAttempt {
     val complete = BooleanMonitor(false)
 
     // Set before [complete]
@@ -153,7 +154,8 @@ class PathChildrenCache
    * Starts the cache. In a primed mode ([StartMode.BUILD_INITIAL_CACHE] or
    * [StartMode.POST_INITIALIZED_EVENT]) the snapshot loads on the executor; when it can't
    * load, the cache never watches, reports [io.etcd.recipes.common.ConnectionState.LOST],
-   * and fires no INITIALIZED. With [waitOnStartComplete], that failure is thrown here.
+   * and fires no INITIALIZED. With [waitOnStartComplete], that failure is thrown here. A [close]
+   * while etcd isn't answering ends the start, which then throws.
    *
    * [StartMode.NORMAL] makes one read, to learn the revision to watch from, whether or not
    * [waitOnStartComplete] is set. When that fails, or a primed start's executor refuses the load,
@@ -165,7 +167,7 @@ class PathChildrenCache
     mode: StartMode,
     waitOnStartComplete: Boolean = true,
   ): PathChildrenCache {
-    val attempt = StartAttempt(isPrimed = mode != StartMode.NORMAL)
+    val attempt = StartAttempt()
     synchronized(this) {
       if (startCalled.load())
         throw EtcdRecipeRuntimeException("start() already called")
@@ -198,12 +200,9 @@ class PathChildrenCache
       // No snapshot, just every change from now on. "Now" is the revision read here, not
       // whenever the watch goes live: a child created in between would be missed for good.
       // Every response carries it, so this asks for the least: whether one key exists.
-      val now = client.getResponse(trailingPath, getOption { withCountOnly(true) }, resilience.rpc)
-      synchronized(this) {
-        checkCloseNotCalled() // or nothing would ever close the watch
-        setupWatcher(now.header.revision + 1)
-        attempt.complete.set(true)
-      }
+      val now = client.getResponse(trailingPath, getOption { withCountOnly(true) }, closableRpc)
+      if (!setupWatcher(now.header.revision + 1)) throw closedWhileStarting()
+      attempt.complete.set(true)
     } else {
       executor.execute {
         withRecipeLoggingContext { loadDataAndStartWatcher(mode == StartMode.POST_INITIALIZED_EVENT, attempt) }
@@ -244,7 +243,7 @@ class PathChildrenCache
     loaderThread = Thread.currentThread()
     try {
       val start = TimeSource.Monotonic.markNow()
-      val resp = client.getResponse(trailingPath, childrenOption(), resilience.rpc)
+      val resp = client.getResponse(trailingPath, childrenOption(), closableRpc)
       val initial = resp.kvs.map { kv -> ChildData(kv.key.asString.substring(trailingPath.length), kv.value) }
       synchronized(applyLock) {
         initial.forEach { child -> cacheMap[child.key] = child.value }
@@ -253,16 +252,20 @@ class PathChildrenCache
       resilience.metrics.recordCacheSync(cachePath, start.elapsedNow(), initial.size)
 
       if (postInitialized) fireInitialized(initial)
-      // A close() from an INITIALIZED listener (or another thread) means no watch at all
-      if (!closeCalled.load()) setupWatcher(resp.header.revision + 1)
+      // No watch at all after a close() from an INITIALIZED listener, or from another thread
+      val _ = setupWatcher(resp.header.revision + 1)
     } catch (e: Throwable) {
-      logger.error(e) { "Priming $cachePath failed; the cache will not update" }
-      attempt.failure = e
-      recordException(e)
-      reportConnectionLost()
+      if (closableRpcs.hasEnded) {
+        attempt.failure = closedWhileStarting(e)
+      } else {
+        logger.error(e) { "Priming $cachePath failed; the cache will not update" }
+        attempt.failure = e
+        recordException(e)
+        reportConnectionLost()
+      }
     } finally {
+      attempt.complete.set(true) // first: a doClose() that finds no loader takes this to be unfinished
       loaderThread = null
-      attempt.complete.set(true)
     }
   }
 
@@ -274,9 +277,10 @@ class PathChildrenCache
     fireChildEvent(event)
   }
 
+  // Calls no more listeners once the cache is closed: close() waits only so long for the one running
   @Suppress("TooGenericExceptionCaught")
   private fun fireChildEvent(event: PathChildrenCacheEvent) {
-    listeners.forEach { listener ->
+    listeners.asSequence().takeWhile { !isClosed }.forEach { listener ->
       try {
         listener.childEvent(event)
       } catch (e: Throwable) {
@@ -292,16 +296,24 @@ class PathChildrenCache
       withSortField(GetOption.SortTarget.KEY)
     }
 
-  private fun setupWatcher(startRevision: Long) {
+  // Watches from [startRevision] on. False once the cache is closed: nothing would end the watch.
+  private fun setupWatcher(startRevision: Long): Boolean =
+    synchronized(watcherLock) {
+      val isOpen = !closeCalled.load()
+      if (isOpen) watcher = watchFrom(startRevision)
+      isOpen
+    }
+
+  private fun watchFrom(startRevision: Long): Watch.Watcher {
     logger.debug { "Setting up watch for $trailingPath at rev $startRevision" }
     val watchOption = watchOption { isPrefix(true).withRevision(startRevision) }
-    watcher = withRecipeLoggingContext {
+    return withRecipeLoggingContext {
       client.watcher(
         trailingPath,
         watchOption,
         resilience.watch,
         recoveryListener = { event -> onRecoveryEvent(event) },
-        resyncWith = { reconcile(emitEvents = true) },
+        resyncWith = { reconcile(emitEvents = true, closableRpc) }, // close() waits for the dispatcher
       ) { watchResponse ->
         watchResponse.events
           .forEach { event ->
@@ -372,7 +384,7 @@ class PathChildrenCache
    * already applied is re-read rather than applied, so a concurrent event is never undone.
    */
   fun rebuild() {
-    reconcile(emitEvents = false)
+    reconcile(emitEvents = false, resilience.rpc)
   }
 
   // Snapshot etcd's current children, reconcile the live map in place, and return the
@@ -380,10 +392,13 @@ class PathChildrenCache
   // and on the watch dispatcher for a compaction resync, so it takes applyLock rather than
   // the cache monitor (which a concurrent close() may hold). A resync emits the gap's
   // changes as events, since no watch event will ever report them.
-  private fun reconcile(emitEvents: Boolean): Long {
+  private fun reconcile(
+    emitEvents: Boolean,
+    rpc: RpcResilience,
+  ): Long {
     repeat(MAX_SNAPSHOT_ATTEMPTS) {
       val start = TimeSource.Monotonic.markNow()
-      val resp = client.getResponse(trailingPath, childrenOption(), resilience.rpc)
+      val resp = client.getResponse(trailingPath, childrenOption(), rpc)
       val snapshotRevision = resp.header.revision
       val fresh = resp.kvs.associate { kv -> kv.key.asString.substring(trailingPath.length) to kv.value }
       val changes =
@@ -454,34 +469,38 @@ class PathChildrenCache
 
   @Synchronized
   override fun doClose() {
-    // Wait for the background loader before touching the watcher: in
-    // BUILD_INITIAL_CACHE / POST_INITIALIZED_EVENT modes the watcher is
-    // assigned inside loadDataAndStartWatcher() running on `executor`. If
-    // close() runs before that task assigns `watcher`, closing here first
-    // would no-op on a null reference and the later-assigned watcher (and
-    // its dispatcher executor) would leak. A close() from an INITIALIZED
-    // listener runs on the loader itself, which then skips the watch. A NORMAL
-    // start has no loader: one that is still reading finds the cache closed, and
-    // only its waiters need releasing.
+    // A start in progress sets up no watch from here on (see setupWatcher), and close() has ended
+    // its read. So there is a loader to wait for only because it may be running an INITIALIZED
+    // listener, and none should run after close(). It gets as long to return as a watch callback
+    // does. A close() from that listener runs on the loader itself. Without a loader (a NORMAL
+    // start, or one its executor hasn't run) there are only waiters to release.
     startAttempt?.let { attempt ->
+      val loader = loaderThread
       when {
-        !attempt.isPrimed -> if (!attempt.complete.get()) attempt.fail(closedWhileStarting())
-        Thread.currentThread() !== loaderThread -> attempt.complete.waitUntilTrue()
+        loader == null -> {
+          if (!attempt.complete.get()) attempt.fail(closedWhileStarting())
+        }
+
+        loader !== Thread.currentThread() -> {
+          if (!attempt.complete.waitUntilTrue(LISTENER_WAIT))
+            logger.warn { "An INITIALIZED listener of $cachePath is still running after $LISTENER_WAIT" }
+        }
       }
     }
 
-    watcher?.close()
-    watcher = null
+    synchronized(watcherLock) { watcher.also { watcher = null } }?.close()
 
     listeners.clear()
 
     if (userExecutor == null) (executor as ExecutorService).shutdown()
   }
 
-  private fun closedWhileStarting() = EtcdRecipeRuntimeException("$cachePath was closed while starting")
+  private fun closedWhileStarting(cause: Throwable? = null) =
+    EtcdRecipeRuntimeException("$cachePath was closed while starting", cause)
 
   companion object {
     private val logger = KotlinLogging.logger {}
     private const val MAX_SNAPSHOT_ATTEMPTS = 10
+    private val LISTENER_WAIT = 5.seconds
   }
 }

@@ -173,7 +173,8 @@ convenience form — `buildInitial = true` maps to `BUILD_INITIAL_CACHE`, `false
 
 `INITIALIZED` fires before the watch starts, so it precedes every child event, and every
 listener receives the same snapshot. An `INITIALIZED` listener may call `rebuild()`,
-`clear()`, or `close()`.
+`clear()`, or `close()`. Once the cache is closed, no further listener is called, not even for an
+event that others have already received.
 
 !!! warning "`NORMAL` does not start with what is already there"
 
@@ -211,7 +212,8 @@ If the snapshot can't be loaded (etcd unreachable past the RPC budget, say), the
 never starts watching, so it would never update. Rather than present that as a healthy,
 empty cache, it fails: `start()` with the default wait throws
 `EtcdRecipeRuntimeException`, as does `waitOnStartComplete()`, `connectionState` moves to
-`LOST`, and no `INITIALIZED` fires.
+`LOST`, and no `INITIALIZED` fires. Closing the cache from another thread ends a load that is
+still waiting for etcd.
 
 ### Reading
 

@@ -24,6 +24,8 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import io.mockk.mockk
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -100,6 +102,34 @@ class ConnectionStateTests : StringSpec() {
       connector.connectionState shouldBe ConnectionState.CONNECTED
     }
 
+    "what a recipe reported lost keeps it LOST until it is regained" {
+      val connector = TestConnector()
+      val writes = Any()
+      connector.reportLost(writes)
+      connector.watchEvent(WatchRecoveryEvent.Suspended("/k", boom))
+      connector.watchEvent(WatchRecoveryEvent.Resubscribed("/k", 1L))
+      connector.connectionState shouldBe ConnectionState.LOST
+      connector.reportRegained(Any()) // something else
+      connector.connectionState shouldBe ConnectionState.LOST
+      connector.reportRegained(writes)
+      connector.connectionState shouldBe ConnectionState.RECONNECTED
+    }
+
+    "regaining what was never lost changes nothing" {
+      val connector = TestConnector()
+      connector.reportRegained(Any())
+      connector.connectionState shouldBe ConnectionState.CONNECTED
+    }
+
+    "a stream that is gone for good outlasts a loss that was regained" {
+      val connector = TestConnector()
+      val writes = Any()
+      connector.reportLost(writes)
+      connector.watchEvent(WatchRecoveryEvent.Failed("/k", boom))
+      connector.reportRegained(writes)
+      connector.connectionState shouldBe ConnectionState.LOST
+    }
+
     "a mirrored permanent LOST lasts until its connector reports that it is over" {
       val inner = TestConnector()
       val other = TestConnector()
@@ -117,6 +147,51 @@ class ConnectionStateTests : StringSpec() {
 
       inner.reportStreamRetired(remaining = ConnectionState.RECONNECTED)
       pollUntil(5.seconds) { outer.connectionState == ConnectionState.RECONNECTED } shouldBe true
+    }
+
+    "a mirrored permanent LOST ends with the mirroring" {
+      val inner = TestConnector()
+      val outer = TestConnector()
+      val stopMirroring = outer.mirror(inner)
+      inner.leaseEvent(LeaseEvent.Failed(7L, null))
+      pollUntil(5.seconds) { outer.isLostForGood } shouldBe true
+
+      stopMirroring()
+      outer.reportConnectionSuspended()
+      outer.connectionState shouldBe ConnectionState.SUSPENDED
+    }
+
+    "a loss that was still to be delivered when the mirroring ended is ignored" {
+      val inner = TestConnector()
+      val outer = TestConnector()
+      val delivering = CountDownLatch(1)
+      val goOn = CountDownLatch(1)
+      val delivered = CountDownLatch(1)
+      // Listeners are notified in the order they were added, so this one holds up the mirror's
+      inner.addConnectionStateListener { _, _ ->
+        delivering.countDown()
+        goOn.await()
+      }
+      val stopMirroring = outer.mirror(inner)
+      inner.addConnectionStateListener { _, _ -> delivered.countDown() }
+      inner.leaseEvent(LeaseEvent.Failed(7L, null))
+      delivering.await(5, TimeUnit.SECONDS) shouldBe true
+
+      stopMirroring()
+      goOn.countDown()
+      delivered.await(5, TimeUnit.SECONDS) shouldBe true
+      outer.connectionState shouldBe ConnectionState.CONNECTED
+      outer.isLostForGood shouldBe false
+    }
+
+    "a connector's own permanent LOST outlasts the mirroring" {
+      val inner = TestConnector()
+      val outer = TestConnector()
+      val stopMirroring = outer.mirror(inner)
+      outer.watchEvent(WatchRecoveryEvent.Failed("/k", boom))
+      stopMirroring()
+      outer.watchEvent(WatchRecoveryEvent.Resubscribed("/k", 1))
+      outer.connectionState shouldBe ConnectionState.LOST
     }
 
     "a connector's own permanent LOST outlasts the recovery of one it mirrors" {

@@ -97,6 +97,15 @@ class RecheckTests : StringSpec() {
       cancelled.forEach { cause -> Waiter(cause).recheckAfter(resumed).failure.load() shouldBe null }
     }
 
+    "a re-read that the waiter's close() ended is no failure" {
+      Waiter(EtcdRecipeRuntimeException("read failed", RpcEndedException())).recheckAfter(startedOver).run {
+        reads shouldBe 1
+        reported shouldHaveSize 0
+        failure.load() shouldBe null
+        latch.count shouldBe 1L
+      }
+    }
+
     "a re-read that ran out of the waiter's time ends quietly" {
       val waiter = Waiter(DeadlinePassedException(unavailable)).recheckAfter(resynced)
       waiter.reads shouldBe 1

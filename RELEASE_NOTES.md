@@ -18,6 +18,11 @@ whose re-read fails during recovery, a latch whose next term can't start, and a 
 whose lease dies in flight each used to leave an item, a thread, or a node stuck. All of them
 now recover or report the failure.
 
+**Outages don't hold you up.** While etcd is unreachable, closing a leader selector, a barrier,
+or a path cache ends the call in progress instead of waiting out its retries, and a counted
+barrier's timeout covers the whole wait. A candidate that isn't allowed to write the leader key
+now reports `LOST` instead of looking healthy.
+
 **Locks keep better books.** A lost hold is remembered until its own `unlock()`, however many
 holds the thread takes in between, and a semaphore release never gives up someone else's live
 permit while a lost one is outstanding.

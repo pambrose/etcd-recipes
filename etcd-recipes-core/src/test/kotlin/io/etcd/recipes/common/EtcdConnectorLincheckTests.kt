@@ -22,6 +22,7 @@ import io.etcd.jetcd.Client
 import io.kotest.core.spec.style.StringSpec
 import org.jetbrains.lincheck.datastructures.ModelCheckingOptions
 import org.jetbrains.lincheck.datastructures.Operation
+import org.jetbrains.lincheck.datastructures.Validate
 import java.lang.reflect.Proxy
 
 // The connector's state and exception bookkeeping never touch the client
@@ -46,6 +47,13 @@ class ReportingConnector : EtcdConnector(unusedClient) {
 /** The connection-state machine's operations, for Lincheck. */
 class ConnectionStateOperations {
   private val connector = ReportingConnector()
+  private val writes = Any()
+
+  @Operation
+  fun writesRefused() = connector.reportLost(writes)
+
+  @Operation
+  fun writesAccepted() = connector.reportRegained(writes)
 
   @Operation
   fun watchSuspended() = connector.watch(WatchRecoveryEvent.Suspended("/key", cause))
@@ -78,6 +86,23 @@ class ConnectionStateOperations {
   fun healthy() = connector.isHealthy()
 }
 
+/** Closing a recipe while another thread starts it again, for Lincheck. */
+class CloseAndReopenOperations {
+  private val connector = ReportingConnector()
+
+  @Operation
+  fun close() = connector.close()
+
+  @Operation
+  fun reopen() = connector.reopen()
+
+  @Validate
+  fun closedExactlyWhenItsRpcsEnded() =
+    check(connector.isClosed == connector.closableRpcs.hasEnded) {
+      "closed: ${connector.isClosed}, but its RPCs ended: ${connector.closableRpcs.hasEnded}"
+    }
+}
+
 /** The recorded-exceptions list's operations, for Lincheck. */
 class RecordedExceptionOperations {
   private val connector = ReportingConnector()
@@ -99,9 +124,9 @@ class RecordedExceptionOperations {
  * An [EtcdConnector]'s connection state and recorded exceptions are updated by every stream a
  * recipe runs (watch dispatchers, lease healers, the acquiring thread), concurrently. Lincheck
  * checks that concurrent updates and reads behave as if they ran one at a time, including a
- * permanent LOST that only a reset, or replacing the lost stream, clears. (Listener delivery runs on a JDK thread pool,
- * which Lincheck's model checker doesn't handle alongside test threads; ConnectorNotificationTests
- * covers its ordering.)
+ * permanent LOST that only a reset, replacing the lost stream, or regaining what was lost clears.
+ * (Listener delivery runs on a JDK thread pool, which Lincheck's model checker doesn't handle
+ * alongside test threads; ConnectorNotificationTests covers its ordering.)
  */
 class EtcdConnectorLincheckTests : StringSpec() {
   private fun modelChecking() = ModelCheckingOptions().iterations(30).invocationsPerIteration(500)
@@ -109,6 +134,25 @@ class EtcdConnectorLincheckTests : StringSpec() {
   init {
     "concurrent connection-state events and reads are linearizable" {
       modelChecking().check(ConnectionStateOperations::class)
+    }
+
+    // Otherwise a closed recipe could sit out an outage, or an open one have its calls ended
+    "a recipe closed as it starts again is wholly closed or wholly open" {
+      ModelCheckingOptions()
+        .iterations(0)
+        .invocationsPerIteration(1_000)
+        .addCustomScenario {
+          initial { actor(CloseAndReopenOperations::close) }
+          parallel {
+            thread { actor(CloseAndReopenOperations::reopen) }
+            thread { actor(CloseAndReopenOperations::close) }
+          }
+        }.addCustomScenario {
+          parallel {
+            thread { actor(CloseAndReopenOperations::reopen) }
+            thread { actor(CloseAndReopenOperations::close) }
+          }
+        }.check(CloseAndReopenOperations::class)
     }
 
     "concurrent exception recording, clearing, and reads are linearizable" {

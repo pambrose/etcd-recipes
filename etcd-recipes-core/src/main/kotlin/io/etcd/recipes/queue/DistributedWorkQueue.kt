@@ -53,9 +53,10 @@ import io.etcd.recipes.common.hasPassed
 import io.etcd.recipes.common.isLeaseNotFound
 import io.etcd.recipes.common.isRefusal
 import io.etcd.recipes.common.putOption
-import io.etcd.recipes.common.readWithin
+import io.etcd.recipes.common.rpcWithin
 import io.etcd.recipes.common.selfHealingKeepAlive
 import io.etcd.recipes.common.setTo
+import io.etcd.recipes.common.timeLeft
 import io.etcd.recipes.common.transaction
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.withWatcher
@@ -419,7 +420,7 @@ class DistributedWorkQueue
   private inline fun <T> reading(
     deadline: ComparableTimeMark?,
     read: (RpcResilience) -> T,
-  ): T = readWithin(resilience.rpc, deadline, read)
+  ): T = rpcWithin(resilience.rpc, deadline, read)
 
   private fun recordReceive(start: ComparableTimeMark) =
     resilience.metrics.recordQueue("receive", queuePath, start.elapsedNow())
@@ -787,8 +788,7 @@ class DistributedWorkQueue
         var cap = config.sweepInterval
         delayedHeadRemaining(deadline)?.let { cap = minOf(cap, it) }
         sweepDueIn?.let { cap = minOf(cap, it.coerceAtLeast(MIN_SWEEP_WAIT)) }
-        val wait =
-          if (deadline == null) cap else minOf(cap, -deadline.elapsedNow())
+        val wait = minOf(cap, deadline.timeLeft())
         if (wait > Duration.ZERO) {
           latch.await(wait.inWholeMilliseconds, TimeUnit.MILLISECONDS)
         }

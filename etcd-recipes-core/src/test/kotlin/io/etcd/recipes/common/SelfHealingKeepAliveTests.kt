@@ -30,12 +30,15 @@ import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldContain
+import io.kotest.matchers.comparables.shouldBeLessThan
 import io.kotest.matchers.shouldBe
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.fetchAndDecrement
@@ -43,6 +46,7 @@ import kotlin.concurrent.atomics.fetchAndIncrement
 import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTime
 
 /**
  * Unit tests for [SelfHealingKeepAlive]. jetcd's [Lease] is mocked (in the style of
@@ -60,10 +64,8 @@ class SelfHealingKeepAliveTests : StringSpec() {
     /** Heal-path grant calls that should fail before one succeeds. */
     val grantFailures = AtomicInt(0)
 
-    private fun granted(): CompletableFuture<LeaseGrantResponse> {
-      val id = nextId.fetchAndIncrement()
-      return CompletableFuture.completedFuture(mockk<LeaseGrantResponse> { every { this@mockk.id } returns id })
-    }
+    private fun granted(): CompletableFuture<LeaseGrantResponse> =
+      CompletableFuture.completedFuture(grantedLease(nextId.fetchAndIncrement()))
 
     val lease: Lease =
       mockk {
@@ -238,6 +240,44 @@ class SelfHealingKeepAliveTests : StringSpec() {
       // grantFailures decrements once per heal-grant attempt; no movement = no attempts
       (mocks.grantFailures.load() >= grantsAtClose - 1) shouldBe true
       events.none { it is LeaseEvent.Restored } shouldBe true
+    }
+
+    "close() ends a heal attempt that etcd isn't answering, and reports no abandoned heal" {
+      listOf("keepAliveOnce", "grant", "establish").forEach { unanswered ->
+        val mocks = HealMocks()
+        val asked = CountDownLatch(1)
+        when (unanswered) {
+          "grant" -> {
+            every { mocks.lease.grant(any(), any(), any()) } answers {
+              asked.countDown()
+              CompletableFuture()
+            }
+          }
+
+          "keepAliveOnce" -> {
+            every { mocks.lease.keepAliveOnce(any()) } answers {
+              asked.countDown()
+              CompletableFuture()
+            }
+          }
+        }
+        val established = AtomicInt(0)
+        val events = CopyOnWriteArrayList<LeaseEvent>()
+        val once = LeaseResilience(RetryPolicy.bounded(maxAttempts = 1, delay = 1.milliseconds))
+        val keepAlive =
+          mocks.client.recipeKeepAlive(2.seconds, once, { events += it }, RpcResilience.DEFAULT) { _, rpc ->
+            if (established.incrementAndFetch() > 1) {
+              asked.countDown()
+              awaitRpc(rpc, "establish", CompletableFuture<Unit>()) // the heal's own write
+            }
+            true
+          }
+        mocks.observers.first().onCompleted()
+        asked.await(5, TimeUnit.SECONDS) shouldBe true
+        val elapsed = measureTime { keepAlive.close() }
+        withClue("$unanswered: close() took $elapsed") { elapsed shouldBeLessThan 2.seconds }
+        withClue("$unanswered: events") { events.map { it::class } shouldBe listOf(LeaseEvent.Expired::class) }
+      }
     }
 
     "initial establish returning false aborts and revokes the lease" {

@@ -12,10 +12,12 @@
 (*      waiting keys in its round, deletes /ready guarded on the round's   *)
 (*      create revision (retried; a failure leaves it parked) and then     *)
 (*      leaves, released;                                                  *)
-(*   4. or leaves unreleased on a timeout.                                 *)
-(* Leaving deletes its waiting key. A waiting key's lease can expire while *)
-(* the party is parked; its healer puts the key back. Parties loop: each   *)
-(* calls waitOnBarrier() Waits times.                                      *)
+(*   4. or leaves unreleased on a timeout, which covers steps 1 and 2 too. *)
+(* Any of the transactions in 1 to 3 can commit without its answer         *)
+(* reaching the party, which then retries it. Leaving deletes its waiting  *)
+(* key. A waiting key's lease can expire while the party is parked; its    *)
+(* healer puts the key back. Parties loop: each calls waitOnBarrier()      *)
+(* Waits times.                                                            *)
 (*                                                                         *)
 (* A watch on the barrier prefix (DELETE of /ready, PUT under its round)   *)
 (* plus the rechecks after watch recovery deliver every change the         *)
@@ -29,9 +31,11 @@ CONSTANTS
   N,              \* memberCount
   Waits,          \* how many times each party calls waitOnBarrier()
   MaxExpiries,    \* how many times each party's waiting-key lease may expire
-  AllowTimeouts   \* whether a parked party may give up
+  MaxLost,        \* how many answers to transactions that committed may be lost, in all
+  AllowTimeouts   \* whether a party may give up
 
-ASSUME N \in Nat \ {0} /\ Waits \in Nat /\ MaxExpiries \in Nat /\ AllowTimeouts \in BOOLEAN
+ASSUME /\ N \in Nat \ {0} /\ Waits \in Nat /\ MaxExpiries \in Nat /\ MaxLost \in Nat
+       /\ AllowTimeouts \in BOOLEAN
 
 \* Each wait advances the revision at most 4 times (join, register, release, leave),
 \* plus 2 per lease expiry (expire, heal), so every revision stays within Revs.
@@ -45,11 +49,12 @@ VARIABLES
   round,      \* each party's round; 0 when it isn't waiting
   waitsLeft,  \* the waits each party has yet to start
   expiries,   \* the lease expiries each party has had
+  lost,       \* how many answers have been lost
   tripped,    \* history: the rounds whose /ready was deleted
   peak,       \* history: the most waiting keys each round ever had at once
   released    \* history: <<party, round>> for each release
 
-vars == <<rev, ready, waiting, pc, round, waitsLeft, expiries, tripped, peak, released>>
+vars == <<rev, ready, waiting, pc, round, waitsLeft, expiries, lost, tripped, peak, released>>
 
 Count(r, keys) == Cardinality({k \in keys : k[1] = r})
 
@@ -61,6 +66,7 @@ TypeOK ==
   /\ round \in [Parties -> {0} \cup Revs]
   /\ waitsLeft \in [Parties -> 0 .. Waits]
   /\ expiries \in [Parties -> 0 .. MaxExpiries]
+  /\ lost \in 0 .. MaxLost
   /\ tripped \subseteq Revs
   /\ peak \in [Revs -> Nat]
   /\ released \subseteq Parties \X Revs
@@ -73,6 +79,7 @@ Init ==
   /\ round = [p \in Parties |-> 0]
   /\ waitsLeft = [p \in Parties |-> Waits]
   /\ expiries = [p \in Parties |-> 0]
+  /\ lost = 0
   /\ tripped = {}
   /\ peak = [r \in Revs |-> 0]
   /\ released = {}
@@ -84,6 +91,11 @@ PutKey(p) ==
   IN /\ waiting' = keys
      /\ rev' = rev + 1
      /\ peak' = [peak EXCEPT ![r] = IF Count(r, keys) > @ THEN Count(r, keys) ELSE @]
+
+\* A transaction of a party commits, but its answer is lost
+LoseAnswer ==
+  /\ lost < MaxLost
+  /\ lost' = lost + 1
 
 \* p's wait ends: its waiting key is deleted (if present) and it can wait again
 Leave(p, isReleased) ==
@@ -108,21 +120,42 @@ Join(p) ==
             /\ UNCHANGED <<ready, rev>>
   /\ pc' = [pc EXCEPT ![p] = "joined"]
   /\ waitsLeft' = [waitsLeft EXCEPT ![p] = @ - 1]
-  /\ UNCHANGED <<waiting, expiries, tripped, peak, released>>
+  /\ UNCHANGED <<waiting, expiries, tripped, peak, released, lost>>
 
-\* 2. The waiting key's establish: a create under waiting/<round>/
+\* 1a. joinRound() starts a round, but the answer is lost. The party retries, which is Join
+\*     again, or gives up, which is staying idle. (When it finds a round, it changes nothing.)
+JoinUnanswered(p) ==
+  /\ LoseAnswer
+  /\ pc[p] = "idle"
+  /\ waitsLeft[p] > 0
+  /\ ready = 0
+  /\ ready' = rev + 1
+  /\ rev' = rev + 1
+  /\ UNCHANGED <<waiting, pc, round, waitsLeft, expiries, tripped, peak, released>>
+
+\* 2. registerWaiter(): a create under waiting/<round>/. A retry that finds the key there, under
+\*    its own lease, takes it as registered.
 Register(p) ==
   /\ pc[p] = "joined"
-  /\ PutKey(p)
+  /\ IF <<round[p], p>> \in waiting THEN UNCHANGED <<waiting, rev, peak>> ELSE PutKey(p)
   /\ pc' = [pc EXCEPT ![p] = "parked"]
-  /\ UNCHANGED <<ready, round, waitsLeft, expiries, tripped, released>>
+  /\ UNCHANGED <<ready, round, waitsLeft, expiries, tripped, released, lost>>
+
+\* 2a. registerWaiter() creates the key, but the answer is lost: others count this party before
+\*     it goes on. (Giving up revokes the lease, so a create that arrives after that is refused.)
+RegisterUnanswered(p) ==
+  /\ LoseAnswer
+  /\ pc[p] = "joined"
+  /\ <<round[p], p>> \notin waiting
+  /\ PutKey(p)
+  /\ UNCHANGED <<ready, pc, round, waitsLeft, expiries, tripped, released>>
 
 \* 3a. checkWaiterCount(): /ready no longer names this round, so it tripped
 Passed(p) ==
   /\ pc[p] = "parked"
   /\ ready # round[p]
   /\ Leave(p, TRUE)
-  /\ UNCHANGED <<ready, waitsLeft, expiries, tripped, peak>>
+  /\ UNCHANGED <<ready, waitsLeft, expiries, tripped, peak, lost>>
 
 \* 3b. checkWaiterCount(): the round is full, so release it before leaving
 Full(p) ==
@@ -130,7 +163,7 @@ Full(p) ==
   /\ ready = round[p]
   /\ Count(round[p], waiting) >= N
   /\ pc' = [pc EXCEPT ![p] = "releasing"]
-  /\ UNCHANGED <<rev, ready, waiting, round, waitsLeft, expiries, tripped, peak, released>>
+  /\ UNCHANGED <<rev, ready, waiting, round, waitsLeft, expiries, tripped, peak, released, lost>>
 
 \* 3c. releaseRound(): delete /ready guarded on the round's create revision. A failed
 \*     compare means the round is already over; either way the party goes on to leave.
@@ -142,26 +175,38 @@ ReleaseRound(p) ==
             /\ rev' = rev + 1
        ELSE UNCHANGED <<ready, tripped, rev>>
   /\ pc' = [pc EXCEPT ![p] = "leaving"]
-  /\ UNCHANGED <<waiting, round, waitsLeft, expiries, peak, released>>
+  /\ UNCHANGED <<waiting, round, waitsLeft, expiries, peak, released, lost>>
 
 \* 3d. Only then does the party leave, released (closeKeepAlive(), a separate RPC)
 Finish(p) ==
   /\ pc[p] = "leaving"
   /\ Leave(p, TRUE)
-  /\ UNCHANGED <<ready, waitsLeft, expiries, tripped, peak>>
+  /\ UNCHANGED <<ready, waitsLeft, expiries, tripped, peak, lost>>
 
 \* 3e. releaseRound()'s retries fail (an etcd blip): recorded, and the party stays parked
 ReleaseFails(p) ==
   /\ pc[p] = "releasing"
   /\ pc' = [pc EXCEPT ![p] = "parked"]
-  /\ UNCHANGED <<rev, ready, waiting, round, waitsLeft, expiries, tripped, peak, released>>
+  /\ UNCHANGED <<rev, ready, waiting, round, waitsLeft, expiries, tripped, peak, released, lost>>
 
-\* 4. A parked party times out
+\* 3f. releaseRound() deletes /ready, but the answer is lost, and the retries fail: the party
+\*     stays parked, so it sees that its round is over (Passed), unless it times out first
+ReleaseUnanswered(p) ==
+  /\ LoseAnswer
+  /\ pc[p] = "releasing"
+  /\ ready = round[p]
+  /\ ready' = 0
+  /\ tripped' = tripped \cup {round[p]}
+  /\ rev' = rev + 1
+  /\ pc' = [pc EXCEPT ![p] = "parked"]
+  /\ UNCHANGED <<waiting, round, waitsLeft, expiries, peak, released>>
+
+\* 4. A party times out, parked or still setting up
 Timeout(p) ==
   /\ AllowTimeouts
-  /\ pc[p] = "parked"
+  /\ pc[p] \in {"joined", "parked"}
   /\ Leave(p, FALSE)
-  /\ UNCHANGED <<ready, waitsLeft, expiries, tripped, peak>>
+  /\ UNCHANGED <<ready, waitsLeft, expiries, tripped, peak, lost>>
 
 \* The waiting key's lease expires while its party waits: etcd deletes the key
 Expire(p) ==
@@ -171,19 +216,30 @@ Expire(p) ==
   /\ waiting' = waiting \ {<<round[p], p>>}
   /\ rev' = rev + 1
   /\ expiries' = [expiries EXCEPT ![p] = @ + 1]
-  /\ UNCHANGED <<ready, pc, round, waitsLeft, tripped, peak, released>>
+  /\ UNCHANGED <<ready, pc, round, waitsLeft, tripped, peak, released, lost>>
+
+\* It expires before the party has its registration confirmed: nothing renews or heals it yet, so
+\* the retry is refused and the wait fails
+ExpireInSetup(p) ==
+  /\ pc[p] = "joined"
+  /\ <<round[p], p>> \in waiting
+  /\ expiries[p] < MaxExpiries
+  /\ Leave(p, FALSE)
+  /\ expiries' = [expiries EXCEPT ![p] = @ + 1]
+  /\ UNCHANGED <<ready, waitsLeft, tripped, peak, lost>>
 
 \* The healer re-grants a lease and puts the key back
 Heal(p) ==
   /\ pc[p] \in {"parked", "releasing", "leaving"}
   /\ <<round[p], p>> \notin waiting
   /\ PutKey(p)
-  /\ UNCHANGED <<ready, pc, round, waitsLeft, expiries, tripped, released>>
+  /\ UNCHANGED <<ready, pc, round, waitsLeft, expiries, tripped, released, lost>>
 
 PartyStep(p) ==
   \/ Join(p) \/ Register(p) \/ Passed(p) \/ Full(p)
   \/ ReleaseRound(p) \/ Finish(p) \/ ReleaseFails(p) \/ Timeout(p)
-  \/ Expire(p) \/ Heal(p)
+  \/ JoinUnanswered(p) \/ RegisterUnanswered(p) \/ ReleaseUnanswered(p)
+  \/ Expire(p) \/ ExpireInSetup(p) \/ Heal(p)
 
 \* A party left alone in a round waits for good (as the recipe does without a timeout), so
 \* the models don't check for deadlock.
@@ -211,8 +267,17 @@ NoEarlyTrip == \A r \in tripped : peak[r] >= N
 \* a round that everyone else still sees standing (review issue 40).
 ReleasedAfterTrip == \A pr \in released : pr[2] \in tripped
 
+\* Every waiting key is that of a party still waiting in its round: one that gave up, even
+\* while it was registering, isn't counted.
+OnlyWaitersCounted == \A k \in waiting : round[k[2]] = k[1]
+
 (* Liveness, without timeouts *)
 
-\* Once a round is full, it trips
-FullRoundsTrip == \A r \in Revs : (Count(r, waiting) >= N) ~> (r \in tripped)
+\* Once a round is full of parties that have registered, it trips. (One whose registration isn't
+\* confirmed can still fail, and leave.)
+Registered == {k \in waiting : pc[k[2]] # "joined"}
+FullRoundsTrip == \A r \in Revs : (Count(r, Registered) >= N) ~> (r \in tripped)
+
+\* A party that joined a round gets registered or fails: a lost answer doesn't leave it stuck
+SetupEnds == \A p \in Parties : (pc[p] = "joined") ~> (pc[p] # "joined")
 =============================================================================

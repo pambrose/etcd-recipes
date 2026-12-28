@@ -37,12 +37,19 @@ import java.util.concurrent.CompletableFuture
 internal fun leaseNotFound() =
   EtcdExceptionFactory.newEtcdException(ErrorCode.NOT_FOUND, "etcdserver: requested lease not found")
 
+/** A granted lease with the recipes' default TTL. */
+internal fun grantedLease(leaseId: Long): LeaseGrantResponse =
+  mockk {
+    every { id } returns leaseId
+    every { ttl } returns EtcdConnector.DEFAULT_TTL_SECS
+  }
+
 /**
  * MockK fixture for a [Client] whose every transaction reports failure and whose
  * lease grant returns [leaseId]. Drives a recipe's "lease granted, then CAS fails"
  * path so a test can assert the lease is revoked. Expose [lease] so the caller can
  * `verify { lease.revoke(leaseId) }`. A failed transaction's `Else` read finds a key
- * created at revision 1; a plain read finds none.
+ * created at revision 1, bound to no lease; a plain read finds none.
  */
 internal class FailingLeaseMocks(
   val leaseId: Long,
@@ -52,7 +59,11 @@ internal class FailingLeaseMocks(
 
     init {
         val txn = mockk<Txn>()
-        val createdAtOne = mockk<KeyValue> { every { createRevision } returns 1L }
+        val createdAtOne =
+            mockk<KeyValue> {
+                every { createRevision } returns 1L
+                every { lease } returns 0L
+            }
         val existing = mockk<GetResponse> { every { kvs } returns [createdAtOne] }
         val failedTxn =
             mockk<TxnResponse> {
@@ -77,7 +88,7 @@ internal class FailingLeaseMocks(
                 every { get(any(), any()) } returns CompletableFuture.completedFuture(absent)
             }
 
-        val granted = mockk<LeaseGrantResponse> { every { id } returns leaseId }
+        val granted = grantedLease(leaseId)
         every { lease.grant(any()) } returns CompletableFuture.completedFuture(granted)
         every { lease.revoke(leaseId) } returns CompletableFuture.completedFuture(mockk<LeaseRevokeResponse>())
 

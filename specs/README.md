@@ -27,17 +27,21 @@ SHA-256, and needs only Java. CI runs every model on every pull request and push
 Parties join the round in progress (a round is `/ready`'s create revision), register a
 lease-bound waiting key under `waiting/<round>/`, and leave once `/ready` no longer names
 their round. The party that sees the round full deletes `/ready` guarded on the round,
-retried, and leaves only after. Parties loop, time out, and have their waiting keys' leases
-expire and heal.
+retried, and leaves only after. Parties loop, time out at any point, and have their waiting
+keys' leases expire and heal. A transaction can commit without its answer reaching the party,
+which then retries it or gives up.
 
 | Property | Kind | Guarantees |
 | --- | --- | --- |
 | `NoEarlyTrip` | invariant | A round trips only after `N` parties were waiting in it at once (review issue 41) |
 | `ReleasedAfterTrip` | invariant | A party leaves released only after its round's `/ready` was deleted (review issue 40) |
-| `FullRoundsTrip` | liveness | Without timeouts, every full round trips, even when releases fail transiently |
+| `OnlyWaitersCounted` | invariant | Every waiting key belongs to a party still waiting in that round: one that gave up while registering isn't counted |
+| `FullRoundsTrip` | liveness | Without timeouts, every round full of registered parties trips, even when releases fail transiently |
+| `SetupEnds` | liveness | A party that joined a round gets registered or fails, even when answers are lost |
 
 Models: `CountBarrier.cfg` (3 parties, `N` = 2, 2 waits each, timeouts, one lease expiry each:
-8.5M states, about 15 s) and `CountBarrierLiveness.cfg` (2 parties, no timeouts).
+10.5M states, about 15 s), `CountBarrierLost.cfg` (the same with up to 3 lost answers and 1 wait
+each) and `CountBarrierLiveness.cfg` (2 parties, up to 2 lost answers, no timeouts).
 
 ### `ReadWriteLock.tla` — `DistributedReadWriteLock`
 

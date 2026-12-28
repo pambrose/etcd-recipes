@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 
 // The shortest attempt a bounded call makes, even once its deadline has passed
 private val MIN_ATTEMPT = 1.milliseconds
@@ -49,38 +50,46 @@ internal fun RpcResilience.within(
   )
 }
 
-/** This RPC budget for a call made on behalf of something that may end: once it [hasEnded], no retry starts. */
-internal fun RpcResilience.until(hasEnded: () -> Boolean): RpcResilience {
-  val base = retryPolicy
-  return withBudget({ attempt, elapsed -> if (hasEnded()) null else base.nextDelay(attempt, elapsed) })
-}
+/** This RPC budget for calls that are part of [scope]: they fail at once when it ends. */
+internal fun RpcResilience.until(scope: RpcScope): RpcResilience = withBudget(scope = scope)
+
+/**
+ * This RPC budget for a call that gives up something bound to a lease of [ttl] that is no longer
+ * renewed. etcd does that by itself once the lease expires, so no attempt waits longer. The call
+ * is in no [RpcScope]: that one ended may be the reason for it.
+ */
+internal fun RpcResilience.forCleanup(ttl: Duration): RpcResilience =
+  withBudget(attemptLimit = { minOf(attemptTimeout, ttl) }, scope = null)
 
 /** This config with its RPC budget bounded by [deadline]; see [RpcResilience.within]. */
 internal fun ResilienceConfig.within(deadline: ComparableTimeMark?): ResilienceConfig =
   if (deadline == null) this else copy(rpc = rpc.within(deadline))
 
-// The least time each read gets in a call whose timeout is very short, or whose deadline passes
-// while it still has a read to make: enough for a healthy etcd to answer
-internal val MIN_READ = 500.milliseconds
+// The least time each RPC gets in a call whose timeout is very short, or whose deadline passes
+// while it still has an RPC to make: enough for a healthy etcd to answer
+internal val MIN_RPC = 500.milliseconds
 
-/** Ends a call bounded by a deadline: one of its reads failed for lack of time. */
+/** Ends a call bounded by a deadline: one of its RPCs failed for lack of time. */
 internal class DeadlinePassedException(
   cause: Throwable,
-) : EtcdRecipeRuntimeException("The deadline passed during a read", cause)
+) : EtcdRecipeRuntimeException("The deadline passed during an RPC", cause)
+
+/** Whether this only says that a wait is over: its deadline passed, or its recipe was closed, during an RPC. */
+internal fun Throwable.isWaitOver(): Boolean = this is DeadlinePassedException || isRpcEnded()
 
 /**
- * [read] on behalf of a call bounded by [deadline], which gets what is left of its time (at
- * least [MIN_READ]) instead of the whole budget of [rpc]. Throws [DeadlinePassedException] when
- * it goes unanswered past the deadline: time ran out, which isn't a failure of the call. For
- * reads only; see [RpcResilience.within].
+ * [call], an RPC on behalf of something bounded by [deadline], which gets what is left of its time
+ * (at least [MIN_RPC]) instead of the whole budget of [rpc]. Throws [DeadlinePassedException] when
+ * it goes unanswered past the deadline: time ran out, which isn't a failure. For reads, and for
+ * writes that are undone or harmless if they commit after that; see [RpcResilience.within].
  */
-internal inline fun <T> readWithin(
+internal inline fun <T> rpcWithin(
   rpc: RpcResilience,
   deadline: ComparableTimeMark?,
-  read: (RpcResilience) -> T,
+  call: (RpcResilience) -> T,
 ): T =
   try {
-    read(rpc.within(deadline, MIN_READ))
+    call(rpc.within(deadline, MIN_RPC))
   } catch (e: EtcdRecipeRuntimeException) {
     if (deadline.hasPassed() && e.isRetriableRpcFailure()) throw DeadlinePassedException(e)
     throw e
@@ -106,8 +115,7 @@ internal fun CountDownLatch.awaitUntil(deadline: ComparableTimeMark?): Boolean {
     await()
     return true
   }
-  val remaining = -deadline.elapsedNow() // negative elapsed = time still left
-  return await(remaining.inWholeNanoseconds, TimeUnit.NANOSECONDS) // doesn't wait when it's zero or less
+  return await(deadline.timeLeft().inWholeNanoseconds, TimeUnit.NANOSECONDS) // doesn't wait when it's zero
 }
 
 /** Sleeps [pause], but not past [deadline]. */
@@ -115,9 +123,17 @@ internal fun pauseWithin(
   pause: Duration,
   deadline: ComparableTimeMark?,
 ) {
-  val bounded = if (deadline == null) pause else minOf(pause, -deadline.elapsedNow())
+  val bounded = minOf(pause, deadline.timeLeft())
   if (bounded > Duration.ZERO) Thread.sleep(bounded.inWholeMilliseconds)
 }
 
+/** The deadline of a call that starts now and may take [timeout]; none when that is infinite. */
+internal fun deadlineIn(timeout: Duration): ComparableTimeMark? =
+  if (timeout.isInfinite()) null else TimeSource.Monotonic.markNow() + timeout
+
 /** Whether [deadline] (if any) has passed. */
 internal fun ComparableTimeMark?.hasPassed(): Boolean = this != null && hasPassedNow()
+
+/** The time left until this deadline: never negative, and infinite when there is none. */
+internal fun ComparableTimeMark?.timeLeft(): Duration =
+  if (this == null) Duration.INFINITE else (-elapsedNow()).coerceAtLeast(Duration.ZERO)

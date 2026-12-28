@@ -23,7 +23,6 @@ import com.pambrose.common.util.randomId
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.watch.WatchEvent.EventType.DELETE
 import io.etcd.recipes.barrier.DistributedBarrier.Companion.defaultClientId
-import io.etcd.recipes.common.DeadlinePassedException
 import io.etcd.recipes.common.EstablishDeclinedException
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
@@ -32,15 +31,17 @@ import io.etcd.recipes.common.SelfHealingKeepAlive
 import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.WatchRecoveryListener
 import io.etcd.recipes.common.awaitUntil
+import io.etcd.recipes.common.deadlineIn
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.isKeyPresent
+import io.etcd.recipes.common.isWaitOver
 import io.etcd.recipes.common.putOption
-import io.etcd.recipes.common.readWithin
 import io.etcd.recipes.common.recheckUntilAnswered
-import io.etcd.recipes.common.selfHealingKeepAlive
+import io.etcd.recipes.common.recipeKeepAlive
+import io.etcd.recipes.common.rpcWithin
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
 import io.etcd.recipes.common.watchOption
@@ -55,7 +56,6 @@ import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 
 @JvmOverloads
 fun <T> withDistributedBarrier(
@@ -102,17 +102,21 @@ constructor(
   // The public isBarrierSet() keeps the check.
   // A timed wait's reads are bounded by its [deadline].
   private fun barrierKeyPresent(deadline: ComparableTimeMark? = null): Boolean =
-    readWithin(resilience.rpc, deadline) { rpc -> client.isKeyPresent(barrierPath, rpc) }
+    rpcWithin(closableRpc, deadline) { rpc -> client.isKeyPresent(barrierPath, rpc) }
 
   fun isBarrierSet(): Boolean {
     checkCloseNotCalled()
     return barrierKeyPresent()
   }
 
+  /**
+   * Sets the barrier; false when it is already set. A [close] while this waits for etcd ends it
+   * with an [io.etcd.recipes.common.EtcdRecipeRuntimeException].
+   */
   @Synchronized
   fun setBarrier(): Boolean {
     checkCloseNotCalled()
-    return if (client.isKeyPresent(barrierPath, resilience.rpc)) {
+    return if (client.isKeyPresent(barrierPath, closableRpc)) {
       false
     } else {
       // Create unique token to avoid collision from clients with same id
@@ -131,16 +135,16 @@ constructor(
       val retired = AtomicBoolean(false)
       try {
         keepAliveLease = withRecipeLoggingContext {
-          client.selfHealingKeepAlive(
+          client.recipeKeepAlive(
             leaseTtlSecs.seconds,
             resilience.lease,
             leaseListener = { event -> recordLeaseEvent(event, "Barrier", barrierPath, logger) },
-            rpc = resilience.rpc,
-          ) { lease ->
+            rpc = closableRpc,
+          ) { lease, rpc ->
             if (retired.load()) {
               false // explicitly removed: do not re-arm
             } else {
-              client.transaction(resilience.rpc) {
+              client.transaction(rpc) {
                 If(barrierPath.doesNotExist)
                 Then(barrierPath.setTo(uniqueToken, putOption { withLeaseId(lease.id) }))
               }.isSucceeded
@@ -161,6 +165,10 @@ constructor(
     }
   }
 
+  /**
+   * Lifts the barrier, whoever set it; false when this instance already has. [close] ends a call in
+   * progress as it does [setBarrier]'s.
+   */
   @Synchronized
   fun removeBarrier(): Boolean {
     checkCloseNotCalled()
@@ -168,7 +176,7 @@ constructor(
       false
     } else {
       retireHealer()
-      client.deleteKey(barrierPath, resilience.rpc)
+      client.deleteKey(barrierPath, closableRpc)
       barrierRemoved = true
       true
     }
@@ -200,9 +208,10 @@ constructor(
   fun waitOnBarrier(timeout: Duration): Boolean {
     checkCloseNotCalled()
     return try {
-      waitUntil(if (timeout.isInfinite()) null else TimeSource.Monotonic.markNow() + timeout)
-    } catch (e: DeadlinePassedException) {
-      logger.debug(e) { "Ran out of time reading $barrierPath" }
+      waitUntil(deadlineIn(timeout))
+    } catch (e: EtcdRecipeRuntimeException) {
+      if (!e.isWaitOver()) throw e
+      logger.debug(e) { "The wait on $barrierPath ended during an RPC" }
       false
     }
   }
@@ -219,7 +228,7 @@ constructor(
       // watch-establishment window (between this probe and the watch going live)
       // is still delivered; the pre-live recheck below is then only a fast path.
       val startProbe =
-        readWithin(resilience.rpc, deadline) { rpc ->
+        rpcWithin(closableRpc, deadline) { rpc ->
           client.getResponse(barrierPath, getOption { withCountOnly(true) }, rpc)
         }
       val barrierPresentAtStart = startProbe.count > 0L
@@ -325,8 +334,8 @@ constructor(
 
   @Synchronized
   override fun doClose() {
+    activeWaiters.forEach { cancelWait -> cancelWait() } // first: retiring the healer can take a while
     retireHealer()
-    activeWaiters.forEach { cancelWait -> cancelWait() }
   }
 
   companion object {

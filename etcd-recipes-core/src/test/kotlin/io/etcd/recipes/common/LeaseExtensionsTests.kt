@@ -22,7 +22,6 @@ import io.etcd.jetcd.Client
 import io.etcd.jetcd.Lease
 import io.etcd.jetcd.common.exception.ErrorCode
 import io.etcd.jetcd.common.exception.EtcdExceptionFactory
-import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.support.CloseableClient
 import io.grpc.stub.StreamObserver
@@ -50,8 +49,6 @@ class LeaseExtensionsTests : StringSpec() {
         return mockk { every { leaseClient } returns leaseMock }
     }
 
-    private fun leaseOf(leaseId: Long): LeaseGrantResponse = mockk { every { id } returns leaseId }
-
     init {
         // Only a lost lease (NOT_FOUND) means renewal stopped; a transient stream error
         // is restarted by jetcd itself (see KeepAliveReportingTests).
@@ -60,7 +57,7 @@ class LeaseExtensionsTests : StringSpec() {
             val client = capturingClient(leaseId = 5L, observerSlot = observerSlot)
 
             val recorded: MutableList<Throwable> = []
-            client.keepAlive(leaseOf(5L)) { recorded += it }
+            client.keepAlive(grantedLease(5L)) { recorded += it }
 
             val gone = EtcdExceptionFactory.newEtcdException(
               ErrorCode.NOT_FOUND,
@@ -79,7 +76,7 @@ class LeaseExtensionsTests : StringSpec() {
             val client = capturingClient(leaseId = 6L, observerSlot = observerSlot)
 
             val recorded: MutableList<Throwable> = []
-            client.keepAlive(leaseOf(6L)) { recorded += it }
+            client.keepAlive(grantedLease(6L)) { recorded += it }
 
             observerSlot.captured.onCompleted()
 
@@ -93,7 +90,7 @@ class LeaseExtensionsTests : StringSpec() {
             val observerSlot = slot<StreamObserver<LeaseKeepAliveResponse>>()
             val client = capturingClient(leaseId = 7L, observerSlot = observerSlot)
 
-            client.keepAlive(leaseOf(7L))
+            client.keepAlive(grantedLease(7L))
 
             observerSlot.captured.onError(RuntimeException("ignored"))
             observerSlot.captured.onCompleted()

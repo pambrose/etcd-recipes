@@ -40,6 +40,8 @@ import io.grpc.StatusRuntimeException
 import io.grpc.stub.StreamObserver
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
@@ -88,8 +90,32 @@ class HookedClient(
   /** The next this-many `kvClient.get(key, option)` calls or transaction commits fail. */
   val refuseKvCalls = AtomicInt(0)
 
-  /** While set, `kvClient.get(key, option)` calls and transaction commits never complete (etcd is unreachable). */
+  /** While set, only transaction commits fail: a client whose role can read but not write. */
+  val refuseTxns = AtomicBoolean(false)
+
+  /** While set, `kvClient.get(key, option)` calls and transaction commits never complete. */
   val hangKv = AtomicBoolean(false)
+
+  /**
+   * While set, etcd is unreachable: no KV or lease call completes. Watches and lease renewals that
+   * were already set up go on, so a test can tell the calls' effects from those of a lost lease.
+   */
+  val isUnreachable = AtomicBoolean(false)
+
+  /** How many lease revokes were made while [isUnreachable]. */
+  val unansweredRevokes = AtomicInt(0)
+
+  /** Makes etcd unreachable from the call that next runs [hook], one of this client's; the latch opens then. */
+  fun unreachableFrom(hook: AtomicReference<(() -> Unit)?>): CountDownLatch {
+    val reached = CountDownLatch(1)
+    hook.store {
+      isUnreachable.store(true)
+      reached.countDown()
+    }
+    return reached
+  }
+
+  private fun <T> unanswered(): CompletableFuture<T>? = if (isUnreachable.load()) CompletableFuture() else null
 
   /**
    * When set, the next transaction's caller sees a failure at once, but the transaction itself
@@ -146,7 +172,7 @@ class HookedClient(
   // The outcome a KV fault gives a call instead of sending it, or null when none applies
   private fun <T> kvFault(): CompletableFuture<T>? =
     when {
-      hangKv.load() -> CompletableFuture()
+      hangKv.load() || isUnreachable.load() -> CompletableFuture()
       refuseKv.load() || refuseKvCalls.fetchAndDecrement() > 0 -> refused("call refused")
       else -> null
     }
@@ -174,7 +200,7 @@ class HookedClient(
 
       override fun delete(key: ByteSequence): CompletableFuture<DeleteResponse> {
         beforeDelete.exchange(null)?.invoke()
-        return delegate.kvClient.delete(key)
+        return unanswered() ?: delegate.kvClient.delete(key)
       }
     }
 
@@ -183,14 +209,25 @@ class HookedClient(
       override fun grant(ttl: Long): CompletableFuture<LeaseGrantResponse> {
         beforeLeaseGrant.exchange(null)?.invoke()
         if (hangLeaseGrants.load()) return CompletableFuture()
-        return delegate.leaseClient.grant(ttl)
+        return unanswered() ?: delegate.leaseClient.grant(ttl)
       }
+
+      // A lease healer's re-grant
+      override fun grant(
+        ttl: Long,
+        timeout: Long,
+        unit: TimeUnit,
+      ): CompletableFuture<LeaseGrantResponse> = unanswered() ?: delegate.leaseClient.grant(ttl, timeout, unit)
+
+      override fun keepAliveOnce(leaseId: Long): CompletableFuture<LeaseKeepAliveResponse> =
+        unanswered() ?: delegate.leaseClient.keepAliveOnce(leaseId)
 
       override fun revoke(leaseId: Long): CompletableFuture<LeaseRevokeResponse> =
         if (failLeaseRevokes.fetchAndDecrement() > 0) {
           refused("revoke refused", Status.UNAVAILABLE)
         } else {
-          delegate.leaseClient.revoke(leaseId)
+          unanswered<LeaseRevokeResponse>()?.also { unansweredRevokes.incrementAndFetch() }
+            ?: delegate.leaseClient.revoke(leaseId)
         }
 
       override fun keepAlive(
@@ -232,6 +269,7 @@ class HookedClient(
     override fun commit(): CompletableFuture<TxnResponse> {
       txnCount.incrementAndFetch()
       kvFault<TxnResponse>()?.let { return it }
+      if (refuseTxns.load()) return refused("write refused")
       if (deferNextTxn.compareAndSet(true, false)) {
         deferredTxn.store(real)
         return refused("no answer")

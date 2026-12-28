@@ -19,15 +19,19 @@
 package io.etcd.recipes.election
 
 import io.etcd.recipes.common.connectToEtcd
+import io.etcd.recipes.common.deleteChildren
+import io.etcd.recipes.common.inBackground
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.urls
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.incrementAndFetch
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 // Regression test for: LeaderSelector with the default internal executor
@@ -100,6 +104,43 @@ class LeaderSelectorReuseTests : StringSpec() {
       } finally {
         userExecutor.shutdown()
         userExecutor.awaitTermination(5, TimeUnit.SECONDS)
+      }
+    }
+
+    "close() returns when it comes as a finished selector starts again" {
+      val path = "/election/LeaderSelectorReuseTests-close-in-restart"
+      connectToEtcd(urls) { client ->
+        client.deleteChildren(path)
+        repeat(150) { round ->
+          val terms = AtomicInt(0)
+          val selector =
+            LeaderSelector(
+              client,
+              path,
+              // The first term ends at once, and the second lasts until the selector is closed
+              takeLeadershipBlock = { if (terms.incrementAndFetch() > 1) it.waitUntilFinished() },
+            )
+          selector.start()
+          selector.waitOnLeadershipComplete()
+
+          val together = CyclicBarrier(2)
+          val restarted =
+            inBackground {
+              together.await()
+              selector.start()
+            }
+          val closed =
+            inBackground {
+              together.await()
+              selector.close()
+            }
+          withClue("round $round: close() went on waiting for the term it should have ended") {
+            pollUntil(15.seconds, 1.milliseconds) { closed.isDone && restarted.isDone } shouldBe true
+          }
+          closed.get().getOrThrow()
+          selector.close() // the restart may have come second
+        }
+        client.deleteChildren(path)
       }
     }
 

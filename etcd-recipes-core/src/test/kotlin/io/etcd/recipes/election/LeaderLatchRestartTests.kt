@@ -183,6 +183,28 @@ class LeaderLatchRestartTests : StringSpec() {
       }
     }
 
+    "a latch whose role can't write reports LOST, and leads once it can" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/read-only"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        client.kvFaultStatus.store(Status.PERMISSION_DENIED)
+        client.refuseTxns.store(true)
+        LeaderLatch(client, path, resilience = quick(1_000)).start().use { latch ->
+          withClue("a latch that can't lead reports ${latch.connectionState}") {
+            pollUntil(10.seconds) { latch.connectionState == ConnectionState.LOST } shouldBe true
+          }
+          latch.isHealthy() shouldBe false
+          client.refuseTxns.store(false)
+          withClue("the latch never recovered") { latch.await(20.seconds) shouldBe true }
+          withClue("a leading latch reports ${latch.connectionState}") {
+            pollUntil(5.seconds) { latch.isHealthy() } shouldBe true
+          }
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
     "a latch goes on retrying a failure that may pass" {
       connectToEtcd(urls) { etcd ->
         // A proxy's reset, or etcd's "too many requests": neither says anything about the next try

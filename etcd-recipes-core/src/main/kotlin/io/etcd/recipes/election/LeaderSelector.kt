@@ -21,7 +21,6 @@ package io.etcd.recipes.election
 import com.google.common.util.concurrent.Uninterruptibles
 import com.pambrose.common.concurrent.BooleanMonitor
 import com.pambrose.common.time.timeUnitToDuration
-import com.pambrose.common.util.sleep
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
@@ -47,16 +46,18 @@ import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.getChildrenValues
 import io.etcd.recipes.common.getResponse
 import io.etcd.recipes.common.getValue
+import io.etcd.recipes.common.isClientClosed
 import io.etcd.recipes.common.isKeyPresent
+import io.etcd.recipes.common.isLastingRefusal
 import io.etcd.recipes.common.isLeaseNotFound
+import io.etcd.recipes.common.isRpcEnded
 import io.etcd.recipes.common.leaseGrant
 import io.etcd.recipes.common.leaseRevoke
 import io.etcd.recipes.common.mayHaveLostEvents
 import io.etcd.recipes.common.putOption
-import io.etcd.recipes.common.selfHealingKeepAlive
+import io.etcd.recipes.common.recipeKeepAlive
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
-import io.etcd.recipes.common.until
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.withWatcher
 import io.etcd.recipes.election.LeaderSelector.Companion.defaultClientId
@@ -170,10 +171,6 @@ constructor(
   private val startCallAllowed = AtomicBoolean(true)
   private val leaderPath = ElectionPaths.leaderKey(electionPath)
 
-  // For the candidacy's reads and lease grants, which close() would otherwise wait for: it makes
-  // no retry once the selector is finishing.
-  private val candidacyRpc = resilience.rpc.until { leadershipComplete.get() }
-
   // Wakes the candidacy loop to run for leader: the leader key was deleted, a watch recovery
   // may have missed that, or the selector is finishing. The watch only ever signals here, so
   // no election attempt or term runs on the watch dispatcher.
@@ -190,6 +187,13 @@ constructor(
   private val interruptLock = Any()
   private var interruptible = false // guarded by interruptLock
   private var interruptedByStepDown = false // likewise
+
+  // What reportLost() is told etcd refuses this candidate: reading the leader key, or writing it
+  private val readAccess = Any()
+  private val writeAccess = Any()
+
+  // Whether etcd accepted the last claim to the leader key, won or lost. Only the candidacy uses it.
+  private var claimAccepted = false
 
   init {
     require(electionPath.isNotEmpty()) { "Election path cannot be empty" }
@@ -213,22 +217,7 @@ constructor(
     synchronized(startCallLock) {
       if (!startCallAllowed.load())
         throw EtcdRecipeRuntimeException("Previous call to start() not complete")
-
-      // Re-create the internal executor if a previous close() shut it down,
-      // so the instance can be re-used across start()/close() cycles.
-      if (userExecutor == null && (executor as ExecutorService).isShutdown)
-        executor = Executors.newSingleThreadExecutor()
-
-      terminateWatch.set(false)
-      terminateKeepAlive.set(false)
-      leadershipComplete.set(false)
-      startThreadComplete.set(false)
-      startCalled.store(true)
-      closeCalled.store(false)
-      electedLeader.store(false)
-      startCallAllowed.store(false)
-      attemptSignals.clear()
-      resetConnectionState()
+      resetForStart()
     }
 
     val watchReady = CompletableFuture<Unit>()
@@ -240,10 +229,31 @@ constructor(
       executor.execute { withRecipeLoggingContext { runCandidacy(helpers) } }
     } catch (e: Throwable) {
       // A failed or interrupted watch setup, or e.g. a shut-down user executor rejecting the candidacy
-      abortStart(helpers)
+      endCandidacy(helpers)
       throw startFailure(e)
     }
     return this
+  }
+
+  // Holds the monitor, as close() does, so that a close() is over before this or comes after it. In
+  // the middle of this, it could end up waiting for the new candidacy without having ended it. The
+  // last candidacy is over, so a close() that has the monitor isn't waiting for that.
+  @Synchronized
+  private fun resetForStart() {
+    // Re-create the internal executor if a previous close() shut it down,
+    // so the instance can be re-used across start()/close() cycles.
+    if (userExecutor == null && (executor as ExecutorService).isShutdown)
+      executor = Executors.newSingleThreadExecutor()
+
+    terminateWatch.set(false)
+    terminateKeepAlive.set(false)
+    leadershipComplete.set(false)
+    startThreadComplete.set(false)
+    startCalled.store(true)
+    electedLeader.store(false)
+    startCallAllowed.store(false)
+    attemptSignals.clear()
+    reopen()
   }
 
   private fun startFailure(e: Throwable): Throwable =
@@ -262,27 +272,20 @@ constructor(
       }
     }
 
-  // Undoes a start() that failed before its candidacy began, so the selector stays closable
-  // and can be started again.
-  private fun abortStart(helpers: List<Thread>) {
+  // Ends the candidacy, or a start() that failed before it began, so that the selector can be
+  // closed or started again.
+  private fun endCandidacy(helpers: List<Thread>) {
     markLeadershipComplete()
-    helpers.forEach { helper ->
-      // One that is still busy is stuck in an RPC that etcd isn't answering
-      Uninterruptibles.joinUninterruptibly(helper, ABORT_GRACE_MILLIS, TimeUnit.MILLISECONDS)
-      helper.interrupt()
-    }
-    awaitHelpers(helpers)
+    // Uninterruptibly (the interrupt flag is restored afterwards): an interrupt that reached this
+    // thread during the term's cleanup (from a listener, say) would cut the wait short and skip the
+    // startThreadComplete that follows it, which close() waits for without a limit.
+    helpers.forEach { Uninterruptibles.joinUninterruptibly(it, HELPER_JOIN_MILLIS, TimeUnit.MILLISECONDS) }
+    // Both flags flip under startCallLock so a new start() can't interleave and have its
+    // reset overwritten.
     synchronized(startCallLock) {
       startCallAllowed.store(true)
       startThreadComplete.set(true)
     }
-  }
-
-  // Uninterruptibly (the interrupt flag is restored afterwards): an interrupt that reached this
-  // thread during the term's cleanup (from a listener, say) would cut the wait short and skip the
-  // startThreadComplete that follows it, which close() waits for without a limit.
-  private fun awaitHelpers(helpers: List<Thread>) {
-    helpers.forEach { Uninterruptibles.joinUninterruptibly(it, HELPER_JOIN_MILLIS, TimeUnit.MILLISECONDS) }
   }
 
   // Watches the leader key for deletions, which only signal the candidacy loop. Anchored just
@@ -293,7 +296,7 @@ constructor(
   private fun runLeaderWatch(watchReady: CompletableFuture<Unit>) {
     withRecipeLoggingContext {
       try {
-        val anchor = client.getResponse(leaderPath, rpc = candidacyRpc).header.revision + 1
+        val anchor = client.getResponse(leaderPath, rpc = closableRpc).header.revision + 1
         val recoveryListener =
           WatchRecoveryListener { event ->
             withRecipeLoggingContext {
@@ -331,24 +334,63 @@ constructor(
           terminateWatch.waitUntilTrue()
         }
       } catch (e: Throwable) {
-        logger.error(e) { "Leader watch on $leaderPath failed" }
-        recordException(e)
+        recordFailure(e) { "Leader watch on $leaderPath failed" }
         watchReady.completeExceptionally(e)
       }
     }
   }
 
-  @Suppress("TooGenericExceptionCaught")
   private fun runParticipation() {
     withRecipeLoggingContext {
-      try {
-        advertiseParticipation()
-      } catch (e: Throwable) {
-        logger.error(e) { "In advertiseParticipation()" }
-        recordException(e)
-      }
+      val backoff = AttemptBackoff()
+      do {
+        val retryDelay = participateOnce(backoff)
+      } while (retryDelay != null && !terminateKeepAlive.waitUntilTrue(retryDelay))
     }
   }
+
+  // Stays registered as a participant until the candidacy ends. If that fails, returns the wait
+  // before another try: without one, this candidate would run but not be listed. It could still
+  // lead, so this says nothing about its health.
+  @Suppress("TooGenericExceptionCaught")
+  private fun participateOnce(backoff: AttemptBackoff): Duration? =
+    try {
+      advertiseParticipation()
+      null
+    } catch (e: Throwable) {
+      recordFailure(e) { "In advertiseParticipation()" }
+      // An EtcdRecipeException says that another participant is using this clientId
+      if (e.isRpcEnded() || e is EtcdRecipeException) null else backoff.failed()
+    }
+
+  // Records a failure of the candidacy, unless the candidacy's end is what caused it
+  private fun recordFailure(
+    e: Throwable,
+    message: () -> String,
+  ) {
+    if (e.isRpcEnded()) {
+      logger.debug(e, message)
+    } else {
+      logger.error(e, message)
+      recordException(e)
+    }
+  }
+
+  // Reports this candidate LOST for as long as etcd refuses the [access] that [call] needs: its
+  // streams may be fine, but it can't lead. The refused attempt is still retried, so the candidate
+  // recovers once it is granted that access.
+  @Suppress("TooGenericExceptionCaught")
+  private inline fun <T> needing(
+    access: Any,
+    call: () -> T,
+  ): T =
+    try {
+      call().also { reportRegained(access) }
+    } catch (e: Throwable) {
+      // A lease that expired before it was used is no refusal: the next attempt gets another
+      if (e.isClientClosed() || (e.isLastingRefusal() && !e.isLeaseNotFound())) reportLost(access)
+      throw e
+    }
 
   private fun signalAttempt() {
     attemptSignals.offer(Unit)
@@ -366,6 +408,7 @@ constructor(
     try {
       val backoff = AttemptBackoff()
       var lease: LeaseGrantResponse? = null
+      claimAccepted = false
       signalAttempt()
       while (lease == null && awaitAttemptSignal(backoff.delay)) {
         lease = attemptOnce(backoff)
@@ -377,14 +420,7 @@ constructor(
       logger.error(e) { "In the candidacy on $electionPath" }
       recordException(e)
     } finally {
-      markLeadershipComplete()
-      awaitHelpers(helpers)
-      // Both flags flip under startCallLock so a new start() can't interleave and have its
-      // reset overwritten.
-      synchronized(startCallLock) {
-        startCallAllowed.store(true)
-        startThreadComplete.set(true)
-      }
+      endCandidacy(helpers)
     }
   }
 
@@ -407,22 +443,26 @@ constructor(
     try {
       claimLeadership().also { backoff.reset() }
     } catch (e: Throwable) {
-      val delay = backoff.failed()
-      logger.warn(e) {
-        "Election attempt on $electionPath failed; ${delay?.let {
-          "retrying in $it"
-        } ?: "retrying on the next deletion"}"
+      if (e.isRpcEnded()) {
+        logger.debug(e) { "Election attempt on $electionPath ended with the candidacy" }
+      } else {
+        val delay = backoff.failed()
+        logger.warn(e) {
+          "Election attempt on $electionPath failed; ${delay?.let {
+            "retrying in $it"
+          } ?: "retrying on the next deletion"}"
+        }
+        recordException(e)
       }
-      recordException(e)
       null
     }
 
-  // Paces retries of failed election attempts by the watch retry policy.
+  // Paces retries of failed election attempts, and registrations, by the watch retry policy.
   private inner class AttemptBackoff {
     private var failures = 0
     private var failingSince: TimeMark? = null
 
-    /** The wait before the next attempt, or null to wait for the next deletion signal. */
+    /** The wait before the next attempt, or null to make none until something else calls for it. */
     var delay: Duration? = null
       private set
 
@@ -486,6 +526,7 @@ constructor(
     terminateWatch.set(true)
     terminateKeepAlive.set(true)
     leadershipComplete.set(true)
+    closableRpcs.end()
     signalAttempt() // wake the candidacy loop so it can finish
   }
 
@@ -510,7 +551,7 @@ constructor(
     // Wait until key goes away when previous keep alive finishes
     val attemptCount = leaseTtlSecs * 2
     for (i in 0 until attemptCount) {
-      if (!client.isKeyPresent(path, candidacyRpc)) {
+      if (!client.isKeyPresent(path, closableRpc)) {
         break
       }
 
@@ -520,7 +561,7 @@ constructor(
       if (i == attemptCount - 1) {
         logger.error { "Exhausted wait for deletion of participation key $path" }
       } else {
-        sleep(1.seconds)
+        val _ = terminateKeepAlive.waitUntilTrue(1.seconds) // the next read then ends this
       }
     }
 
@@ -529,13 +570,13 @@ constructor(
     // node stays visible in getParticipants() instead of silently disappearing.
     val healer =
       try {
-        client.selfHealingKeepAlive(
+        client.recipeKeepAlive(
           leaseTtlSecs.seconds,
           resilience.lease,
           leaseListener = { event -> recordLeaseEvent(event, "Participation", clientId, logger) },
-          rpc = resilience.rpc,
-        ) { lease ->
-          client.transaction(resilience.rpc) {
+          rpc = closableRpc,
+        ) { lease, rpc ->
+          client.transaction(rpc) {
             If(path.doesNotExist)
             Then(path.setTo(clientId, putOption { withLeaseId(lease.id) }))
           }.isSucceeded
@@ -558,25 +599,33 @@ constructor(
   // another candidate leads (no lease is left behind). Throws when the attempt failed rather
   // than lost, after revoking its lease: a transaction whose outcome is unknown may have
   // committed, and revoking the lease removes the key it would have written.
-  private fun claimLeadership(): LeaseGrantResponse? =
-    // Someone leads: wait for the deletion rather than spend a lease grant on a CAS that can't win
-    if (client.isKeyPresent(leaderPath, candidacyRpc) || leadershipComplete.get()) null else casForLeadership()
+  private fun claimLeadership(): LeaseGrantResponse? {
+    val isLed = needing(readAccess) { client.isKeyPresent(leaderPath, closableRpc) }
+    // Someone leads: wait for the deletion rather than spend a lease grant on a CAS that can't win.
+    // But first make one claim that etcd accepts. It checks the permissions of a transaction whose
+    // guard fails too, so a standby that couldn't take over learns that now.
+    return if (isLed && claimAccepted) null else casForLeadership()
+  }
 
   @Suppress("TooGenericExceptionCaught")
   private fun casForLeadership(): LeaseGrantResponse? {
     // Create unique token to avoid collision from clients with same id
     val uniqueToken = ElectionPaths.leaderToken(clientId)
-    val granted = client.leaseGrant(leaseTtlSecs.seconds, candidacyRpc)
+    claimAccepted = false
+    val granted = client.leaseGrant(leaseTtlSecs.seconds, closableRpc)
     val won =
       try {
-        client.transaction(resilience.rpc) {
-          If(leaderPath.doesNotExist)
-          Then(leaderPath.setTo(uniqueToken, putOption { withLeaseId(granted.id) }))
+        needing(writeAccess) {
+          client.transaction(closableRpc) {
+            If(leaderPath.doesNotExist)
+            Then(leaderPath.setTo(uniqueToken, putOption { withLeaseId(granted.id) }))
+          }
         }.isSucceeded
       } catch (e: Throwable) {
         client.leaseRevoke(granted, resilience.rpc)
         throw e
       }
+    claimAccepted = true
     if (!won) {
       // Lost the CAS: revoke the lease so it does not linger in etcd until its TTL.
       client.leaseRevoke(granted, resilience.rpc)
@@ -709,9 +758,6 @@ constructor(
 
     // How long a finishing candidacy waits for its watch and participation threads to end
     private const val HELPER_JOIN_MILLIS = 10_000L
-
-    // How long a failed start() lets them end by themselves, releasing what they hold
-    private const val ABORT_GRACE_MILLIS = 1_000L
 
     internal fun defaultClientId() = defaultClientId(LeaderSelector::class.simpleName!!)
 

@@ -23,43 +23,54 @@ import com.pambrose.common.time.timeUnitToDuration
 import com.pambrose.common.util.ensureSuffix
 import com.pambrose.common.util.randomId
 import io.etcd.jetcd.Client
+import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.op.CmpTarget
 import io.etcd.jetcd.op.Op
 import io.etcd.jetcd.options.GetOption
 import io.etcd.jetcd.watch.WatchEvent.EventType.DELETE
 import io.etcd.jetcd.watch.WatchEvent.EventType.PUT
 import io.etcd.recipes.barrier.DistributedBarrierWithCount.Companion.defaultClientId
+import io.etcd.recipes.common.DeadlinePassedException
 import io.etcd.recipes.common.EstablishDeclinedException
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeException
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
+import io.etcd.recipes.common.MIN_RPC
 import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.SelfHealingKeepAlive
 import io.etcd.recipes.common.WatchRecoveryEvent
 import io.etcd.recipes.common.WatchRecoveryListener
 import io.etcd.recipes.common.appendToPath
 import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.asString
+import io.etcd.recipes.common.deadlineIn
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.deleteOp
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.equalTo
+import io.etcd.recipes.common.forCleanup
 import io.etcd.recipes.common.getChildCount
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.idempotentTransaction
+import io.etcd.recipes.common.isRpcEnded
+import io.etcd.recipes.common.isWaitOver
 import io.etcd.recipes.common.mayHaveLostEvents
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.recheckUntilAnswered
-import io.etcd.recipes.common.retryRpc
-import io.etcd.recipes.common.selfHealingKeepAlive
+import io.etcd.recipes.common.recipeKeepAlive
+import io.etcd.recipes.common.rpcWithin
 import io.etcd.recipes.common.setTo
-import io.etcd.recipes.common.transaction
+import io.etcd.recipes.common.timeLeft
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.withWatcher
+import io.etcd.recipes.common.within
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicReference
+import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
@@ -116,8 +127,8 @@ constructor(
   // dispatcher thread it would kill the callback outright). close() does not close the
   // client, so these stay valid afterward. The public getter below keeps the check.
   // currentRound() is the round in progress (/ready's createRevision), or null when there is none.
-  private fun currentRound(): Long? =
-    client.getResponse(readyPath, rpc = resilience.rpc).kvs.firstOrNull()?.createRevision
+  private fun currentRound(rpc: RpcResilience = resilience.rpc): Long? =
+    client.getResponse(readyPath, rpc = rpc).kvs.firstOrNull()?.createRevision
 
   private fun roundPath(round: Long) = waitingPath.appendToPath(round.toString())
 
@@ -129,10 +140,15 @@ constructor(
       return client.getChildCount(roundPath(round), resilience.rpc)
     }
 
-  // Joins the round in progress, or starts one, and returns it.
-  private fun joinRound(token: String): Long {
+  // Joins the round in progress, or starts one, and returns it. Retried on a transient failure,
+  // unlike other transactions: a retry after an ambiguous commit finds the /ready it created and
+  // joins that round (or a later one, if others have tripped it meanwhile).
+  private fun joinRound(
+    token: String,
+    rpc: RpcResilience,
+  ): Long {
     val response =
-      client.transaction(resilience.rpc) {
+      client.idempotentTransaction(rpc, "joinBarrier($readyPath)") {
         If(readyPath.doesNotExist)
         Then(readyPath setTo token)
         Else(Op.get(readyPath.asByteSequence, GetOption.DEFAULT))
@@ -144,23 +160,41 @@ constructor(
       response.getResponses.first().kvs.first().createRevision
   }
 
+  // Creates a wait's waiting key, bound to [lease]; whether it is there. Retried like joinRound():
+  // no other wait uses that key, so one under [lease] is from an attempt that did commit.
+  private fun registerWaiter(
+    path: String,
+    token: String,
+    lease: LeaseGrantResponse,
+    rpc: RpcResilience,
+  ): Boolean {
+    val response =
+      client.idempotentTransaction(rpc, "registerWaiter($path)") {
+        If(path.doesNotExist)
+        Then(path.setTo(token, putOption { withLeaseId(lease.id) }))
+        Else(Op.get(path.asByteSequence, GetOption.DEFAULT))
+      }
+    return response.isSucceeded || response.getResponses.first().kvs.any { it.lease == lease.id }
+  }
+
   // Ends [round] by deleting its /ready. Guarded on /ready's createRevision, the delete is
   // idempotent — a retry after an ambiguous commit finds it gone and does nothing — so unlike
   // other transactions it is retried on a transient failure. False, and recorded, when it
   // can't be committed: the caller stays parked rather than leave a round that still stands.
-  private fun releaseRound(round: Long): Boolean =
+  private fun releaseRound(
+    round: Long,
+    rpc: RpcResilience,
+  ): Boolean =
     try {
-      retryRpc(resilience.rpc, "releaseBarrier($readyPath)") {
-        client.kvClient
-          .txn()
-          .If(equalTo(readyPath, CmpTarget.createRevision(round)))
-          .Then(deleteOp(readyPath))
-          .commit()
+      client.idempotentTransaction(rpc, "releaseBarrier($readyPath)") {
+        If(equalTo(readyPath, CmpTarget.createRevision(round)))
+        Then(deleteOp(readyPath))
       }
       true
     } catch (e: EtcdRecipeRuntimeException) {
-      // An interrupted wait (a cancelled coroutine, say) ends as itself, not as a failed release
-      if (Thread.currentThread().isInterrupted) throw e
+      // An interrupted wait (a cancelled coroutine, say) ends as itself, not as a failed release,
+      // and so does one that close() ended
+      if (Thread.currentThread().isInterrupted || e.isRpcEnded()) throw e
       logger.warn(e) { "Couldn't release $barrierPath; its waiters stay parked" }
       recordException(EtcdRecipeRuntimeException("Couldn't release $barrierPath; its waiters stay parked", e))
       false
@@ -175,19 +209,36 @@ constructor(
     timeUnit: TimeUnit,
   ): Boolean = waitOnBarrier(timeUnitToDuration(timeout, timeUnit))
 
-  @Suppress("CyclomaticComplexMethod", "LongMethod", "ThrowsCount")
+  /**
+   * Waits until [memberCount] members are waiting; false when [timeout] elapses first, or when
+   * [close] ends the wait. The timeout covers the whole call: when etcd stops answering, this
+   * returns within about two seconds of it.
+   */
   @Throws(InterruptedException::class, EtcdRecipeException::class)
   fun waitOnBarrier(timeout: Duration): Boolean {
+    checkCloseNotCalled()
+    return try {
+      waitUntil(deadlineIn(timeout))
+    } catch (e: EtcdRecipeRuntimeException) {
+      if (!e.isWaitOver()) throw e
+      logger.debug(e) { "The wait on $barrierPath ended during an RPC" }
+      false
+    }
+  }
+
+  @Suppress("CyclomaticComplexMethod", "LongMethod", "ThrowsCount")
+  private fun waitUntil(deadline: ComparableTimeMark?): Boolean {
     val keepAliveLease = AtomicReference<SelfHealingKeepAlive?>(null)
     val keepAliveClosed = BooleanMonitor(false)
     val cancelled = BooleanMonitor(false)
     val uniqueToken = "$clientId:${randomId(TOKEN_LENGTH)}"
 
-    checkCloseNotCalled()
+    // Every RPC of this wait gets what is left of its time, and ends with close()
+    fun <T> bounded(call: (RpcResilience) -> T): T = rpcWithin(closableRpc, deadline, call)
 
     // Waiters register, and are counted, under their round: keys an earlier round hasn't
     // cleaned up yet can't trip this one
-    val round = joinRound(uniqueToken)
+    val round = bounded { rpc -> joinRound(uniqueToken, rpc) }
     val myWaitingPath = roundPath(round).appendToPath(uniqueToken)
     val waitingPrefix = roundPath(round).ensureSuffix("/")
 
@@ -200,7 +251,9 @@ constructor(
       // the just-created client. keepAliveClosed stays purely the wait/signal flag.
       keepAliveLease.exchange(null)?.let { kac ->
         kac.close()
-        val _ = runCatching { client.deleteKey(myWaitingPath, resilience.rpc) }
+        // Only matters when the revoke failed, and then only until the lease expires
+        val cleanupRpc = resilience.rpc.within(deadline, MIN_RPC).forCleanup(leaseTtlSecs.seconds)
+        val _ = runCatching { client.deleteKey(myWaitingPath, cleanupRpc) }
       }
       keepAliveClosed.set(true)
     }
@@ -208,14 +261,14 @@ constructor(
     fun checkWaiterCount() {
       when {
         // The round already tripped: /ready is gone, or names a later round
-        currentRound() != round -> {
+        bounded { rpc -> currentRound(rpc) } != round -> {
           closeKeepAlive()
         }
 
         // Release the round before leaving it: a tripper that left first and then failed to
         // delete /ready would strand everyone else
-        client.getChildCount(roundPath(round), resilience.rpc) >= memberCount -> {
-          if (releaseRound(round)) closeKeepAlive()
+        bounded { rpc -> client.getChildCount(roundPath(round), rpc) } >= memberCount -> {
+          if (bounded { rpc -> releaseRound(round, rpc) }) closeKeepAlive()
         }
       }
     }
@@ -257,19 +310,14 @@ constructor(
       val healer =
         try {
           withRecipeLoggingContext {
-            client.selfHealingKeepAlive(
-              leaseTtlSecs.seconds,
-              resilience.lease,
-              leaseListener = { event -> recordLeaseEvent(event, "Waiter", barrierPath, logger) },
-              rpc = resilience.rpc,
-            ) { lease ->
-              if (keepAliveClosed.get()) {
-                false
-              } else {
-                client.transaction(resilience.rpc) {
-                  If(myWaitingPath.doesNotExist)
-                  Then(myWaitingPath.setTo(uniqueToken, putOption { withLeaseId(lease.id) }))
-                }.isSucceeded
+            bounded { rpc ->
+              client.recipeKeepAlive(
+                leaseTtlSecs.seconds,
+                resilience.lease,
+                leaseListener = { event -> recordLeaseEvent(event, "Waiter", barrierPath, logger) },
+                rpc = rpc,
+              ) { lease, hookRpc ->
+                !keepAliveClosed.get() && registerWaiter(myWaitingPath, uniqueToken, lease, hookRpc)
               }
             }
           }
@@ -311,11 +359,9 @@ constructor(
             // waiter PUT landing in the watch-establishment window is still delivered;
             // checkWaiterCount below is then only a fast-path recheck.
             val observedRevision =
-              client.getResponse(
-                trailingKey,
-                getOption { isPrefix(true).withCountOnly(true) },
-                resilience.rpc,
-              ).header.revision
+              bounded { rpc -> client.getResponse(trailingKey, getOption { isPrefix(true).withCountOnly(true) }, rpc) }
+                .header
+                .revision
             val watchOption =
               watchOption {
                 if (observedRevision > 0L) withRevision(observedRevision + 1)
@@ -373,7 +419,7 @@ constructor(
                   try {
                     // Check one more time in case watch missed the delete just after last check
                     checkWaiterCount()
-                    keepAliveClosed.waitUntilTrueWithInterruption(timeout)
+                    keepAliveClosed.waitUntilTrueWithInterruption(deadline.timeLeft())
                   } finally {
                     // Stops counting this waiter, whose key it deletes, on a timeout or a failure.
                     // It also ends a recheck still trying, so the watch can close.

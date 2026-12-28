@@ -29,9 +29,10 @@ import io.etcd.jetcd.op.Op
 import io.etcd.jetcd.options.DeleteOption
 import io.etcd.jetcd.options.PutOption
 
-// Transactions get the operation timeout but are NEVER retried: a failed commit is
+// Transactions get the operation timeout but are not retried: a failed commit is
 // ambiguous (it may have been applied), and CAS retry decisions belong to the
-// recipes' own loops (queue dequeue, DistributedAtomicLong).
+// recipes' own loops (queue dequeue, DistributedAtomicLong). For the few that a repeat
+// can't harm there is idempotentTransaction().
 @JvmOverloads
 fun Client.transaction(
   rpc: RpcResilience = RpcResilience.DEFAULT,
@@ -42,6 +43,16 @@ fun Client.transaction(
     "transaction",
     kvClient.txn().receiver().commit(),
   )
+
+/**
+ * [transaction], but retried on a transient failure: only for one that does no harm when it is
+ * repeated after an attempt that failed and yet committed.
+ */
+internal fun Client.idempotentTransaction(
+  rpc: RpcResilience,
+  opName: String,
+  receiver: Txn.() -> Txn,
+): TxnResponse = retryRpc(rpc, opName) { kvClient.txn().receiver().commit() }
 
 fun <T> equalTo(
   bytes: ByteSequence,

@@ -20,10 +20,10 @@ package io.etcd.recipes.lock
 
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.Lease
-import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.recipes.common.RpcResilience
+import io.etcd.recipes.common.grantedLease
 import io.grpc.stub.StreamObserver
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
@@ -44,7 +44,7 @@ class AcquisitionLeaseTests : StringSpec() {
       val lease =
         mockk<Lease> {
           every { grant(any()) } returns
-            CompletableFuture.completedFuture(mockk<LeaseGrantResponse> { every { id } returns 42L })
+            CompletableFuture.completedFuture(grantedLease(42L))
           every { keepAlive(any(), any()) } answers {
             observers += secondArg<StreamObserver<LeaseKeepAliveResponse>>()
             mockk<CloseableClient>(relaxed = true)

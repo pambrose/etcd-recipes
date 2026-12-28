@@ -140,8 +140,8 @@ class BugFixesTests : StringSpec() {
 
     "fix #2: doClose source waits for a primed start's loader before closing the watcher" {
       val src = readSource("src/main/kotlin/io/etcd/recipes/cache/PathChildrenCache.kt")
-      val waitIdx = src.indexOf("attempt.complete.waitUntilTrue()")
-      val closeIdx = src.indexOf("watcher?.close()")
+      val waitIdx = src.indexOf("attempt.complete.waitUntilTrue(LISTENER_WAIT)")
+      val closeIdx = src.indexOf("watcher.also { watcher = null } }?.close()")
       // Both must be present and the wait must precede the close inside doClose.
       (waitIdx > 0) shouldBe true
       (closeIdx > 0) shouldBe true
@@ -195,12 +195,12 @@ class BugFixesTests : StringSpec() {
 
     "fix #5: DistributedBarrier source revokes the lease when CAS fails" {
       val src = readSource("src/main/kotlin/io/etcd/recipes/barrier/DistributedBarrier.kt")
-      // Since 0.12 the barrier lease is owned by selfHealingKeepAlive, whose
+      // Since 0.12 the barrier lease is owned by a SelfHealingKeepAlive, whose
       // establish-declined path revokes the lease it granted — the leak-on-failed-CAS
       // fix lives there now (see SelfHealingKeepAliveTests "initial establish
       // returning false aborts and revokes the lease"). The barrier source must keep
       // routing lease ownership through it rather than hand-rolling grant/keepAlive.
-      src.contains("selfHealingKeepAlive(") shouldBe true
+      src.contains("client.recipeKeepAlive(") shouldBe true
       src.contains("leaseClient.grant") shouldBe false
     }
 

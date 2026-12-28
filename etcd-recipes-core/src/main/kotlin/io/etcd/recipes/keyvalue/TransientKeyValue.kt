@@ -27,7 +27,7 @@ import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.SelfHealingKeepAlive
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.putValue
-import io.etcd.recipes.common.selfHealingKeepAlive
+import io.etcd.recipes.common.recipeKeepAlive
 import io.etcd.recipes.keyvalue.TransientKeyValue.Companion.defaultClientId
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.concurrent.CopyOnWriteArrayList
@@ -115,13 +115,13 @@ constructor(
         // healer re-grants it and re-puts the key, instead of the key silently
         // vanishing while this recipe still looks healthy.
         withRecipeLoggingContext {
-          client.selfHealingKeepAlive(
+          client.recipeKeepAlive(
             leaseTtlSecs.seconds,
             resilience.lease,
             leaseListener = { event -> onLeaseEvent(event) },
             rpc = resilience.rpc,
-          ) { lease ->
-            client.putValue(keyPath, keyValue, putOption { withLeaseId(lease.id) }, resilience.rpc)
+          ) { lease, rpc ->
+            client.putValue(keyPath, keyValue, putOption { withLeaseId(lease.id) }, rpc)
             true
           }
         }

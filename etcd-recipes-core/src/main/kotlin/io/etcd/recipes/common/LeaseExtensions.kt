@@ -26,6 +26,7 @@ import io.etcd.jetcd.support.CloseableClient
 import io.etcd.jetcd.support.Observers
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.DurationUnit
 
 private val logger = KotlinLogging.logger {}
@@ -81,7 +82,8 @@ fun Client.leaseGrant(
  * callers use this on cleanup paths (failed CAS, exception in put loop) where
  * raising a secondary failure would mask the original problem; the lease's TTL
  * is the upper bound on resource retention if the revoke RPC itself fails.
- * The operation timeout applies so cleanup paths cannot park forever.
+ * The operation timeout applies so cleanup paths cannot park forever, and so does the lease's
+ * TTL: past that, a lease nobody renews is gone anyway.
  */
 @Suppress("TooGenericExceptionCaught")
 @JvmOverloads
@@ -90,7 +92,7 @@ fun Client.leaseRevoke(
   rpc: RpcResilience = RpcResilience.DEFAULT,
 ) {
   try {
-    awaitRpc(rpc, "leaseRevoke(${lease.id})", leaseClient.revoke(lease.id))
+    awaitRpc(rpc.forCleanup(lease.ttl.seconds), "leaseRevoke(${lease.id})", leaseClient.revoke(lease.id))
   } catch (e: Throwable) {
     logger.debug(e) { "leaseRevoke(${lease.id}) failed; lease will expire on TTL" }
   }

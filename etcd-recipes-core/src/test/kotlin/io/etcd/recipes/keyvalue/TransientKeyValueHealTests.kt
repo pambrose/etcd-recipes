@@ -23,12 +23,12 @@ import io.etcd.jetcd.Client
 import io.etcd.jetcd.KV
 import io.etcd.jetcd.Lease
 import io.etcd.jetcd.kv.PutResponse
-import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.options.PutOption
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.recipes.common.ConnectionState
 import io.etcd.recipes.common.LeaseEvent
+import io.etcd.recipes.common.grantedLease
 import io.etcd.recipes.common.leaseNotFound
 import io.etcd.recipes.common.pollUntil
 import io.grpc.stub.StreamObserver
@@ -60,18 +60,10 @@ class TransientKeyValueHealTests : StringSpec() {
         every { leaseClient } returns
           mockk<Lease> {
             every { grant(any()) } answers {
-              CompletableFuture.completedFuture(
-                mockk<LeaseGrantResponse> {
-                  every { id } returns nextId.fetchAndIncrement()
-                },
-              )
+              CompletableFuture.completedFuture(grantedLease(nextId.fetchAndIncrement()))
             }
             every { grant(any(), any(), any()) } answers {
-              CompletableFuture.completedFuture(
-                mockk<LeaseGrantResponse> {
-                  every { id } returns nextId.fetchAndIncrement()
-                },
-              )
+              CompletableFuture.completedFuture(grantedLease(nextId.fetchAndIncrement()))
             }
             every { keepAlive(any(), any()) } answers {
               observers += secondArg<StreamObserver<LeaseKeepAliveResponse>>()
