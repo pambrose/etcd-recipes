@@ -20,13 +20,15 @@ package io.etcd.recipes.common
 
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
+import kotlin.time.Duration.Companion.seconds
 
 /** [Client.ping] probes reachability: true against a live cluster, false once the client is closed. */
 class ClientPingTests : StringSpec() {
   init {
     "ping returns true against a reachable cluster" {
       connectToEtcd(urls).use { client ->
-        client.ping() shouldBe true
+        // More than one try: on a busy machine, a new client's first call can outlast a ping's 2 seconds
+        pollUntil(30.seconds) { client.ping() } shouldBe true
       }
     }
 

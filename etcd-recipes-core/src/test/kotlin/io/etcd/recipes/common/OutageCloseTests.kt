@@ -42,9 +42,9 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * `close()` while etcd is unreachable:
  *
- * - it ends a call that is stuck in an RPC, whose retries run out only after about two and a half
- *   minutes with the default budget, rather than wait for the monitor that call holds, or leave the
- *   call's thread stuck;
+ * - it ends a call that is stuck in an RPC, rather than wait for the monitor that call holds or
+ *   leave its thread stuck until the retries run out (about two and a half minutes with the default
+ *   budget);
  * - what it has to give up in etcd takes one lease TTL in all, not one for each registration,
  *   waiter, or hold.
  */
@@ -157,7 +157,7 @@ class OutageCloseTests : StringSpec() {
       },
       "a write lock's lock() that is checking on the reader ahead of it" to { client, path ->
         val rwLock = DistributedReadWriteLock(client, path, LOCK_TTL_SECS)
-        blockingThreads(1) { rwLock.readLock.lock() }
+        rwLock.readLock.lock()
         StuckCall(rwLock, client.afterWatch) { rwLock.writeLock.lock() }
       },
       "a write lock's isLocked" to { client, path ->

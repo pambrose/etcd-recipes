@@ -281,14 +281,14 @@ constructor(
   )
   private fun acquireInternal(deadline: ComparableTimeMark?): Boolean {
     checkCloseNotCalled()
-    checkPermits(untilDeadline(deadline) { canonicalPermits(closableRpc.within(deadline)) } ?: return false)
+    // A deadline bounds every RPC, not just the wait, and close() ends them
+    val bounded = resilience.copy(rpc = closableRpc.within(deadline))
+    checkPermits(untilDeadline(deadline) { canonicalPermits(bounded.rpc) } ?: return false)
     val me = Thread.currentThread()
 
     outer@ while (true) {
       checkCloseNotCalled()
       if (deadline.hasPassed()) return false
-      // A deadline bounds every RPC of the attempt, not just the wait, and close() ends them
-      val bounded = resilience.copy(rpc = closableRpc).within(deadline)
 
       val entryKey = "$holdersPath/$clientId:${randomId(TOKEN_LENGTH)}"
       val attempt = Attempt(me, entryKey)

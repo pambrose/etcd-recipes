@@ -241,12 +241,12 @@ constructor(
       )
     }
 
+    // A deadline bounds every RPC, not just the wait, and close() ends them
+    val bounded = resilience.copy(rpc = closableRpc.within(deadline))
     var mayInheritWriteRank = true
     outer@ while (true) {
       checkCloseNotCalled()
       if (deadline.hasPassed()) return false
-      // A deadline bounds every RPC of the attempt, not just the wait, and close() ends them
-      val bounded = resilience.copy(rpc = closableRpc).within(deadline)
 
       val entryKey = "$entryParent${side.entryPrefix}$clientId:${randomId(TOKEN_LENGTH)}"
       // A write→read downgrade inherits the write entry's rank: see effectiveRank.

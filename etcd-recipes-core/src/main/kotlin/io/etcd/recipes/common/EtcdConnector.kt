@@ -50,10 +50,12 @@ open class EtcdConnector(
   internal val closableRpcs = RpcScope()
 
   /**
-   * This recipe's RPC budget for work that has no use once it is closed. [close] ends these calls
+   * This recipe's RPC budget for work that has no use once it is closed: reads, and writes that are
+   * undone (by a lease's revoke) or harmless if they commit after that. [close] ends these calls
    * rather than wait for them, so anything it has to wait for (a thread it joins, a caller holding
-   * this instance's monitor) must make its RPCs under this. Cleanup must not: see
-   * [RpcResilience.forCleanup].
+   * this instance's monitor) must make its RPCs under this. Two kinds must not: cleanup (see
+   * [RpcResilience.forCleanup]), and a write whose outcome matters once it is sent, such as a
+   * queue's take, since only the wait for it ends.
    */
   internal val closableRpc: RpcResilience = resilience.rpc.until(closableRpcs)
 
