@@ -24,16 +24,13 @@ import io.etcd.jetcd.support.CloseableClient
 import io.etcd.jetcd.support.Observers
 import io.etcd.recipes.common.PendingClose
 import io.etcd.recipes.common.RpcResilience
-import io.etcd.recipes.common.awaitRpc
 import io.etcd.recipes.common.beginLeaseRevoke
 import io.etcd.recipes.common.isLeaseNotFound
 import io.etcd.recipes.common.leaseGrant
-import io.github.oshai.kotlinlogging.KotlinLogging
+import io.etcd.recipes.common.leaseRevoke
 import java.io.Closeable
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
-
-private val logger = KotlinLogging.logger {}
 
 /**
  * The lease behind one lock/permit acquisition: granted eagerly, kept alive from
@@ -119,7 +116,9 @@ internal class AcquisitionLease(
    * entry blocking every successor until the lease's TTL runs out. It is given up after that TTL.
    * Failures are logged, not thrown, since the lease still expires on its own.
    */
-  override fun close() = beginClose().await()
+  override fun close() {
+    val _ = beginClose().await()
+  }
 
   /** [close], up to the wait for etcd to answer the revoke. */
   fun beginClose(): PendingClose {
@@ -134,19 +133,10 @@ internal class AcquisitionLease(
    * returns; during an etcd brownout it overruns by at most that attempt, and a failed revoke
    * leaves the lease to its TTL.
    */
-  @Suppress("TooGenericExceptionCaught")
   fun closePromptly() {
     if (closed.compareAndSet(false, true)) {
       registration.close()
-      try {
-        awaitRpc(
-          RpcResilience.PROBE.withMetrics(rpc.metrics),
-          "leaseRevoke(${lease.id})",
-          client.leaseClient.revoke(lease.id),
-        )
-      } catch (e: Exception) {
-        logger.debug(e) { "leaseRevoke(${lease.id}) failed; the lease will expire on its TTL" }
-      }
+      client.leaseRevoke(lease, RpcResilience.PROBE.withMetrics(rpc.metrics))
     }
   }
 }

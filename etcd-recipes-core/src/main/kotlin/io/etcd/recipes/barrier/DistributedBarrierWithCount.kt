@@ -30,7 +30,6 @@ import io.etcd.jetcd.options.GetOption
 import io.etcd.jetcd.watch.WatchEvent.EventType.DELETE
 import io.etcd.jetcd.watch.WatchEvent.EventType.PUT
 import io.etcd.recipes.barrier.DistributedBarrierWithCount.Companion.defaultClientId
-import io.etcd.recipes.common.DeadlinePassedException
 import io.etcd.recipes.common.EstablishDeclinedException
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeException
@@ -45,7 +44,6 @@ import io.etcd.recipes.common.WatchRecoveryListener
 import io.etcd.recipes.common.appendToPath
 import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.asString
-import io.etcd.recipes.common.closeTogether
 import io.etcd.recipes.common.deadlineIn
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.deleteOp
@@ -59,6 +57,7 @@ import io.etcd.recipes.common.idempotentTransaction
 import io.etcd.recipes.common.isRpcEnded
 import io.etcd.recipes.common.isWaitOver
 import io.etcd.recipes.common.mayHaveLostEvents
+import io.etcd.recipes.common.orElse
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.recheckUntilAnswered
 import io.etcd.recipes.common.recipeKeepAlive
@@ -251,19 +250,16 @@ constructor(
       // check-then-act on keepAliveClosed) also closes the leak where a close() that
       // arrived before the client was assigned would flip keepAliveClosed and strand
       // the just-created client. keepAliveClosed stays purely the wait/signal flag.
-      val revoke = keepAliveLease.exchange(null)?.beginClose()
       val deleteRpc = resilience.rpc.within(deadline, MIN_RPC).forCleanup(leaseTtlSecs.seconds)
-      return PendingClose {
-        if (revoke != null) {
-          revoke.await()
-          // Only matters when the revoke failed, and then only until the lease expires
-          val _ = runCatching { client.deleteKey(myWaitingPath, deleteRpc) }
-        }
-        keepAliveClosed.set(true)
-      }
+      val closing =
+        keepAliveLease.exchange(null)?.beginClose()?.orElse { client.deleteKey(myWaitingPath, deleteRpc) }
+          ?: PendingClose.DONE
+      return PendingClose { closing.await().also { keepAliveClosed.set(true) } }
     }
 
-    fun closeKeepAlive() = beginCloseKeepAlive().await()
+    fun closeKeepAlive() {
+      val _ = beginCloseKeepAlive().await()
+    }
 
     fun checkWaiterCount() {
       when {
@@ -306,7 +302,9 @@ constructor(
     activeWaiters += cancelWait
     // close() sets closeCalled before doClose() runs the registered hooks, so a close()
     // that slipped in after the check above but before this registration is seen here.
-    if (closeCalled.load()) cancelWait().await()
+    if (closeCalled.load()) {
+      val _ = cancelWait().await()
+    }
 
     try {
       // The waiting key is bound to a self-healing lease: if it expires while the
@@ -454,9 +452,7 @@ constructor(
     }
   }
 
-  override fun doClose() {
-    activeWaiters.toList().closeTogether(::recordException) { cancelWait -> cancelWait() }
-  }
+  override fun doClose() = activeWaiters.closeTogether { cancelWait -> cancelWait() }
 
   companion object {
     private val logger = KotlinLogging.logger {}

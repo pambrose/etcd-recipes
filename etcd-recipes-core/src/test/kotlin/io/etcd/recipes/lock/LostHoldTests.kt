@@ -23,8 +23,7 @@ import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.awaitOrFail
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
-import io.etcd.recipes.common.getOption
-import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.leasedUnder
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.urls
 import io.etcd.recipes.coroutines.awaitAcquire
@@ -53,7 +52,7 @@ class LostHoldTests : StringSpec() {
   private fun entries(
     client: Client,
     prefix: String,
-  ) = client.getResponse("$prefix/", getOption { isPrefix(true) }).kvs.filter { it.lease > 0L }
+  ) = client.leasedUnder("$prefix/")
 
   // Expires the only (or oldest) hold under [prefix], as a partition longer than its TTL would.
   private fun loseOldestHold(

@@ -30,14 +30,13 @@ import io.etcd.recipes.common.LeaseEvent
 import io.etcd.recipes.common.LeaseListener
 import io.etcd.recipes.common.PendingClose
 import io.etcd.recipes.common.ResilienceConfig
-import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.SelfHealingKeepAlive
 import io.etcd.recipes.common.appendToPath
-import io.etcd.recipes.common.closeTogether
 import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.doesExist
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.forCleanup
+import io.etcd.recipes.common.orElse
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.recipeKeepAlive
 import io.etcd.recipes.common.setTo
@@ -45,7 +44,6 @@ import io.etcd.recipes.common.transaction
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.concurrent.ConcurrentMap
 import java.util.concurrent.CopyOnWriteArrayList
-import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -88,10 +86,7 @@ constructor(
 
   internal class ServiceInstanceContext(
     val service: ServiceInstance,
-    val client: Client,
     val instancePath: String,
-    private val ttl: Duration,
-    private val rpc: RpcResilience,
   ) {
     // The JSON re-put on every heal; updateService refreshes it so a heal that
     // races an update never resurrects a stale payload.
@@ -102,21 +97,6 @@ constructor(
     // Guarded by healthLock: how its lease is doing, and whether it was replaced or unregistered
     var lastLeaseEvent: LeaseEvent? = null
     var isRetired = false
-
-    fun beginClose(): PendingClose {
-      // Closing the healer stops any healing and revokes the current lease, so the
-      // instance key is released promptly on unregister/close instead of lingering
-      // until TTL (#7). Revoking already deletes the lease-bound key; deleteKey is
-      // belt-and-suspenders, so a failure there (etcd unreachable at shutdown) must not
-      // escape: the key goes with the revoked lease, or at the lease's TTL.
-      val deleteRpc = rpc.forCleanup(ttl)
-      val revoke = healer.beginClose()
-      return PendingClose {
-        revoke.await()
-        runCatching { client.deleteKey(instancePath, deleteRpc) }
-          .onFailure { e -> logger.debug(e) { "Best-effort delete of $instancePath failed" } }
-      }
-    }
   }
 
   /**
@@ -129,7 +109,7 @@ constructor(
     checkCloseNotCalled()
 
     val instancePath = getNamesPath(service)
-    val context = ServiceInstanceContext(service, client, instancePath, leaseTtlSecs.seconds, resilience.rpc)
+    val context = ServiceInstanceContext(service, instancePath)
 
     // Self-healing: if the instance lease expires (partition longer than the TTL),
     // the healer re-grants it and re-runs this CAS, re-registering the instance.
@@ -261,18 +241,20 @@ constructor(
     checkCloseNotCalled()
     val context = serviceContextMap[service.id]
       ?: throw EtcdRecipeException("ServiceInstance not published with registerService()")
-    beginUnregister(context).await()
+    val _ = beginUnregister(context).await()
   }
 
   private fun beginUnregister(context: ServiceInstanceContext): PendingClose {
     serviceContextMap.remove(context.service.id)
     retire(context)
-    return context.beginClose()
+    // Closing the healer stops any healing and revokes the current lease, which deletes the instance
+    // key now rather than at the lease's TTL (#7)
+    val deleteRpc = resilience.rpc.forCleanup(leaseTtlSecs.seconds)
+    return context.healer.beginClose().orElse { client.deleteKey(context.instancePath, deleteRpc) }
   }
 
   @Synchronized
-  override fun doClose() =
-    serviceContextMap.values.toList().closeTogether(::recordException) { context -> beginUnregister(context) }
+  override fun doClose() = serviceContextMap.values.closeTogether { context -> beginUnregister(context) }
 
   internal val namesBasePath: String get() = namesPath
 

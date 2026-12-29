@@ -22,11 +22,9 @@ package io.etcd.recipes.common
 import io.etcd.jetcd.Client
 import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
-import io.etcd.jetcd.lease.LeaseRevokeResponse
 import io.etcd.jetcd.support.CloseableClient
 import io.etcd.jetcd.support.Observers
 import io.github.oshai.kotlinlogging.KotlinLogging
-import java.util.concurrent.CompletableFuture
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.DurationUnit
@@ -91,7 +89,9 @@ fun Client.leaseGrant(
 fun Client.leaseRevoke(
   lease: LeaseGrantResponse,
   rpc: RpcResilience = RpcResilience.DEFAULT,
-) = beginLeaseRevoke(lease, rpc).await()
+) {
+  val _ = beginLeaseRevoke(lease, rpc).await()
+}
 
 /**
  * Sends the revoke of [leaseRevoke], and leaves the wait for its answer to the caller. One that
@@ -105,18 +105,17 @@ internal fun Client.beginLeaseRevoke(
   retryPolicy: RetryPolicy = RetryPolicy.never,
 ): PendingClose {
   val cleanupRpc = rpc.withBudget(retryPolicy).forCleanup(lease.ttl.seconds)
-  val revoke = { leaseClient.revoke(lease.id) }
-  var sent: CompletableFuture<LeaseRevokeResponse>? =
-    try {
-      revoke()
-    } catch (e: Exception) {
-      CompletableFuture.failedFuture(e)
-    }
+  val sent = runCatching { leaseClient.revoke(lease.id) }
   return PendingClose {
+    var attempts = 0
     try {
-      retryRpc(cleanupRpc, "leaseRevoke(${lease.id})") { sent?.also { sent = null } ?: revoke() }
+      retryRpc(cleanupRpc, "leaseRevoke(${lease.id})") {
+        if (attempts++ == 0) sent.getOrThrow() else leaseClient.revoke(lease.id)
+      }
+      true
     } catch (e: Throwable) {
       logger.debug(e) { "leaseRevoke(${lease.id}) failed; lease will expire on TTL" }
+      false
     }
   }
 }

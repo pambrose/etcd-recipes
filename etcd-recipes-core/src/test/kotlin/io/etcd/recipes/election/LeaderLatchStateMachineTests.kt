@@ -20,6 +20,7 @@ package io.etcd.recipes.election
 
 import io.etcd.jetcd.Client
 import io.etcd.recipes.common.pollUntil
+import io.etcd.recipes.common.whileRepeating
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
 import io.mockk.mockk
@@ -55,6 +56,20 @@ class LeaderLatchStateMachineTests : StringSpec() {
       latch.onLostLeadership()
       latch.hasLeadership shouldBe false
       verify(timeout = 5_000, exactly = 1) { listener.notLeader() }
+    }
+
+    "leadership can change while the only listener is removed" {
+      val latch = newLatch()
+      val listener = object : LeaderLatchListener {}
+      whileRepeating({
+        latch.addListener(listener)
+        latch.removeListener(listener)
+      }) {
+        repeat(10_000) {
+          latch.onBecameLeader()
+          latch.onLostLeadership()
+        }
+      }
     }
 
     "a throwing listener is caught and recorded in exceptions" {

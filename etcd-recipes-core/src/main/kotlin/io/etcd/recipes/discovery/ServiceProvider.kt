@@ -48,7 +48,7 @@ class ServiceProvider
   @JvmOverloads
   constructor(
     client: Client,
-    private val namesPath: String,
+    namesPath: String,
     val serviceName: String,
     private val strategy: ProviderStrategy = RandomStrategy,
     private val errorThreshold: Int = DEFAULT_ERROR_THRESHOLD,

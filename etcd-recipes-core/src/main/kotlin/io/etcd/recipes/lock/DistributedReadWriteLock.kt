@@ -28,7 +28,6 @@ import io.etcd.recipes.common.LeaseEvent
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.asString
-import io.etcd.recipes.common.closeTogether
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.getChildrenKeys
 import io.etcd.recipes.common.getOption
@@ -489,12 +488,12 @@ constructor(
   override fun doClose() {
     // Abort in-flight waits first, so an attempt about to win can't publish a hold after
     // the holds below are drained.
-    attempts.toList().forEach { attempt ->
+    attempts.forEach { attempt ->
       if (attempt.phase.compareAndSet(Phase.WAITING, Phase.DEAD)) {
         attempt.wake.load()?.countDown()
       }
     }
-    (readHolds.loseAll() + writeHolds.loseAll()).closeTogether(::recordException) { data -> data.lease.beginClose() }
+    (readHolds.loseAll() + writeHolds.loseAll()).closeTogether { data -> data.lease.beginClose() }
     readLostListeners.clear()
     writeLostListeners.clear()
   }

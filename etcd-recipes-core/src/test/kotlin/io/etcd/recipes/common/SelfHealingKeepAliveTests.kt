@@ -86,6 +86,8 @@ class SelfHealingKeepAliveTests : StringSpec() {
       }
 
     val client: Client = mockk { every { leaseClient } returns lease }
+
+    fun hasRevoked(leaseId: Long): Boolean = runCatching { verify { lease.revoke(leaseId) } }.isSuccess
   }
 
   private fun quickHeals() = LeaseResilience(RetryPolicy.bounded(maxAttempts = 5, delay = 10.milliseconds))
@@ -307,6 +309,49 @@ class SelfHealingKeepAliveTests : StringSpec() {
       verify { mocks.registrations.first().close() }
     }
 
+    "close() revokes the lease at once, even while a lease listener is busy, and then waits for the listener" {
+      val mocks = HealMocks()
+      val busy = CountDownLatch(1)
+      val done = CountDownLatch(1)
+      val listener =
+        LeaseListener {
+          busy.countDown()
+          done.await()
+        }
+      val keepAlive = mocks.client.selfHealingKeepAlive(2.seconds, quickHeals(), listener) { true }
+      mocks.observers.first().onError(IllegalStateException("connection reset"))
+      busy.awaitOrFail(10.seconds, "the listener")
+      val closed = inBackground { keepAlive.close() }
+      withClue("the revoke waited for the listener") {
+        pollUntil(3.seconds) { mocks.hasRevoked(100L) } shouldBe true
+      }
+      withClue("close() didn't wait for the listener") { closed.isDone shouldBe false }
+      done.countDown()
+      closed.get(10, TimeUnit.SECONDS).getOrThrow()
+    }
+
+    "a heal that close() overtakes gives up the lease it granted" {
+      val mocks = HealMocks()
+      val establishing = CountDownLatch(1)
+      val closing = CountDownLatch(1)
+      val keepAlive =
+        mocks.client.selfHealingKeepAlive(2.seconds, quickHeals(), null) { lease ->
+          if (lease.id == 101L) {
+            establishing.countDown()
+            closing.await()
+          }
+          true
+        }
+      mocks.observers.first().onCompleted()
+      establishing.awaitOrFail(10.seconds, "the heal")
+      val closed = inBackground { keepAlive.close() }
+      pollUntil(3.seconds) { mocks.hasRevoked(100L) } shouldBe true
+      closing.countDown()
+      closed.get(10, TimeUnit.SECONDS).getOrThrow()
+      mocks.hasRevoked(101L) shouldBe true
+      withClue("the healed lease was renewed after close()") { mocks.registrations.size shouldBe 1 }
+    }
+
     // start() revokes the lease when the hook throws; the heal path did not, so a CAS
     // that committed but timed out left its key bound to a lease nobody renews, which
     // then expired and took the key with it.
@@ -318,9 +363,7 @@ class SelfHealingKeepAliveTests : StringSpec() {
       }.use {
         mocks.observers.first().onCompleted()
         pollUntil(10.seconds) { establishCalls.load() >= 2 } shouldBe true
-        pollUntil(10.seconds) {
-          runCatching { verify { mocks.lease.revoke(101L) } }.isSuccess
-        } shouldBe true
+        pollUntil(10.seconds) { mocks.hasRevoked(101L) } shouldBe true
       }
     }
 

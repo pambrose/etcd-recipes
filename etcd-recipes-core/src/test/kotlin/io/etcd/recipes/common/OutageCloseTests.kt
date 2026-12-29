@@ -18,6 +18,7 @@
 
 package io.etcd.recipes.common
 
+import io.etcd.recipes.barrier.DistributedBarrier
 import io.etcd.recipes.barrier.DistributedBarrierWithCount
 import io.etcd.recipes.cache.NodeCache
 import io.etcd.recipes.discovery.ServiceCache
@@ -31,8 +32,8 @@ import io.etcd.recipes.lock.DistributedReadWriteLock
 import io.etcd.recipes.lock.DistributedSemaphore
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
+import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.shouldBe
-import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.time.Duration.Companion.seconds
 
@@ -85,6 +86,23 @@ class OutageCloseTests : StringSpec() {
         val discovery = ServiceDiscovery(client, path)
         StuckCall(discovery, client.beforeGet) { discovery.queryForInstance("svc", "id") }
       },
+      "a setBarrier() that is reading the barrier" to { client, path ->
+        val barrier = DistributedBarrier(client, "$path/barrier")
+        StuckCall(barrier, client.beforeGet) { barrier.setBarrier() }
+      },
+      "a setBarrier() that is granting its lease" to { client, path ->
+        val barrier = DistributedBarrier(client, "$path/barrier")
+        StuckCall(barrier, client.beforeLeaseGrant) { barrier.setBarrier() }
+      },
+      "a setBarrier() that is writing its key" to { client, path ->
+        val barrier = DistributedBarrier(client, "$path/barrier")
+        StuckCall(barrier, client.beforeTxn) { barrier.setBarrier() }
+      },
+      "a removeBarrier()" to { client, path ->
+        val barrier = DistributedBarrier(client, "$path/barrier")
+        barrier.setBarrier() shouldBe true
+        StuckCall(barrier, client.beforeDelete) { barrier.removeBarrier() }
+      },
       "a TransientKeyValue's start() that is granting its lease" to { client, path ->
         val transientKey = TransientKeyValue(client, "$path/key", "value", autoStart = false)
         StuckCall(transientKey, client.beforeLeaseGrant) { transientKey.start() }
@@ -112,6 +130,13 @@ class OutageCloseTests : StringSpec() {
       },
     )
 
+  private class Holder(
+    val name: String,
+    val path: String,
+    val client: HookedClient,
+    val recipe: EtcdConnector,
+  )
+
   // A recipe that holds HOLDS things in etcd, each bound to a lease of TTL_SECS
   private val holders =
     mapOf<String, (HookedClient, String) -> EtcdConnector>(
@@ -128,8 +153,7 @@ class OutageCloseTests : StringSpec() {
       },
       "a read-write lock's readers" to { client, path ->
         DistributedReadWriteLock(client, path, leaseTtlSecs = TTL_SECS).also { rwLock ->
-          val locked = List(HOLDS) { inBackground { rwLock.readLock.lock() } }
-          locked.forEach { it.get(10, TimeUnit.SECONDS).getOrThrow() }
+          blockingThreads(HOLDS, 10.seconds) { rwLock.readLock.lock() }
         }
       },
       "a semaphore's permits" to { client, path ->
@@ -149,7 +173,7 @@ class OutageCloseTests : StringSpec() {
           val stuckCall = prepare(client, path)
           val stuck = client.unreachableFrom(stuckCall.from)
           val outcome = inBackground(stuckCall.call)
-          stuck.await(10, TimeUnit.SECONDS) shouldBe true
+          stuck.awaitOrFail(10.seconds, name)
           Thread.sleep(200) // let the call go unanswered
           withClue("close() waited for it") { finishesWithin(10) { stuckCall.recipe.close() } shouldBe true }
           withClue("it outlived close()") { pollUntil(5.seconds) { outcome.isDone } shouldBe true }
@@ -158,7 +182,7 @@ class OutageCloseTests : StringSpec() {
             (failure is EtcdRecipeRuntimeException || failure is EtcdRecipeException) shouldBe true
             failure!!.isRpcEnded() shouldBe true
           }
-          withClue("it isn't a failure to report") { stuckCall.recipe.exceptions shouldBe emptyList() }
+          withClue("it isn't a failure to report") { stuckCall.recipe.exceptions.shouldBeEmpty() }
           client.isUnreachable.store(false)
           withClue("it left a key behind") {
             pollUntil(10.seconds) { etcd.getChildrenKeys(path).isEmpty() } shouldBe true
@@ -167,34 +191,36 @@ class OutageCloseTests : StringSpec() {
       }
     }
 
-    holders.entries.forEachIndexed { index, (name, hold) ->
-      "close() gives up $name at the same time when etcd is unreachable" {
-        connectToEtcd(urls) { etcd ->
-          val path = "$base/held-$index"
-          etcd.deleteChildren(path)
-          val client = HookedClient(etcd)
-          val recipe = hold(client, path)
-          Thread.sleep(500) // let waiters settle
-          client.isUnreachable.store(true)
-          val closed = inBackground { recipe.close() }
-          withClue({ "etcd was asked to revoke only ${client.unansweredRevokes.load()} of $HOLDS leases at first" }) {
-            pollUntil((TTL_SECS - 1).seconds) { client.unansweredRevokes.load() >= HOLDS } shouldBe true
+    // One outage for all of them, since each takes a TTL to close
+    "close() gives up everything a recipe holds at the same time when etcd is unreachable" {
+      connectToEtcd(urls) { etcd ->
+        val held =
+          holders.entries.mapIndexed { index, (name, hold) ->
+            val path = "$base/held-$index"
+            etcd.deleteChildren(path)
+            val client = HookedClient(etcd)
+            Holder(name, path, client, hold(client, path))
           }
-          withClue("close() waited for each in turn") {
+        Thread.sleep(500) // let the barrier's waiters settle
+        held.forEach { it.client.isUnreachable.store(true) }
+        val closing = held.map { holder -> holder to inBackground { holder.recipe.close() } }
+        for ((holder, closed) in closing) {
+          val revokes = holder.client.unansweredRevokes
+          withClue({ "etcd was asked to revoke only ${revokes.load()} of $HOLDS leases of ${holder.name} at first" }) {
+            pollUntil((TTL_SECS - 1).seconds) { revokes.load() >= HOLDS } shouldBe true
+          }
+          withClue("close() waited for each of ${holder.name} in turn") {
             pollUntil((2 * TTL_SECS).seconds) { closed.isDone } shouldBe true
           }
           closed.get().getOrThrow()
-          withClue("something was still being renewed") {
-            pollUntil(10.seconds) { etcd.getChildrenKeys(path).none { it.isHeldKey() } } shouldBe true
+          withClue("one of ${holder.name} was still being renewed") {
+            pollUntil(10.seconds) { etcd.leasedUnder(holder.path).isEmpty() } shouldBe true
           }
-          etcd.deleteChildren(path)
+          etcd.deleteChildren(holder.path)
         }
       }
     }
   }
-
-  // Not a key that outlives its holders: a semaphore's permit count, or a barrier's round
-  private fun String.isHeldKey(): Boolean = !endsWith("/permits") && !endsWith("/ready")
 
   private companion object {
     const val HOLDS = 4

@@ -28,7 +28,6 @@ import io.etcd.recipes.common.LeaseEvent
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.asString
-import io.etcd.recipes.common.closeTogether
 import io.etcd.recipes.common.doesNotExist
 import io.etcd.recipes.common.getChildCount
 import io.etcd.recipes.common.getOption
@@ -475,18 +474,16 @@ constructor(
   override fun doClose() {
     // Abort in-flight waits first, so an attempt about to be admitted can't publish a hold
     // after the holds below are drained.
-    attempts.toList().forEach { attempt ->
+    attempts.forEach { attempt ->
       if (attempt.phase.compareAndSet(Phase.WAITING, Phase.DEAD)) {
         attempt.wake.load()?.countDown()
       }
     }
     val lost =
-      generateSequence {
-        lostPermits.atomically {
-          holds.pollFirst()?.also { lostPermits.record(it.owner, it) }
-        }
-      }.toList()
-    lost.closeTogether(::recordException) { data -> data.lease.beginClose() }
+      lostPermits.atomically {
+        generateSequence { holds.pollFirst() }.onEach { lostPermits.record(it.owner, it) }.toList()
+      }
+    lost.closeTogether { data -> data.lease.beginClose() }
     lostListeners.clear()
   }
 

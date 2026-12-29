@@ -16,27 +16,26 @@
 
 package io.etcd.recipes.common
 
+import io.github.oshai.kotlinlogging.KotlinLogging
+
+private val logger = KotlinLogging.logger {}
+
 /**
- * A close whose requests have been sent, and which has only etcd's answers to wait for. Doing the
- * two steps apart lets several be closed at the same time: see [closeTogether].
+ * A close whose requests have been sent, and which has only the answers to wait for. Doing the two
+ * steps apart lets several be closed at the same time: see [EtcdConnector.closeTogether].
  */
 internal fun interface PendingClose {
-  fun await()
+  /** Waits for the answers. Returns whether etcd confirmed the close; never throws because it didn't. */
+  fun await(): Boolean
 
   companion object {
-    val DONE = PendingClose { }
+    /** The close of something that is closed already. */
+    val DONE = PendingClose { true }
   }
 }
 
-/**
- * Closes all of these at the same time: every [begin] sends its requests before the first answer is
- * awaited. Each wait is limited to the TTL of the lease it gives up, so with an etcd that doesn't
- * answer they take about one TTL in all. One that fails doesn't keep the rest from being closed.
- */
-internal fun <T> Collection<T>.closeTogether(
-  onFailure: (Throwable) -> Unit,
-  begin: (T) -> PendingClose,
-) {
-  val pending = mapNotNull { item -> runCatching { begin(item) }.onFailure(onFailure).getOrNull() }
-  pending.forEach { close -> runCatching { close.await() }.onFailure(onFailure) }
-}
+/** This close, then [fallback] if etcd didn't confirm it: a second way to give up the same thing, best-effort too. */
+internal fun PendingClose.orElse(fallback: () -> Unit): PendingClose =
+  PendingClose {
+    await() || runCatching(fallback).onFailure { e -> logger.debug(e) { "A close's fallback failed" } }.isSuccess
+  }

@@ -20,13 +20,17 @@ package io.etcd.recipes.common
 
 import com.pambrose.common.concurrent.thread
 import com.pambrose.common.util.isNotNull
+import io.etcd.jetcd.Client
+import io.etcd.jetcd.KeyValue
 import org.junit.jupiter.api.Assertions.fail
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.thread
 import kotlin.time.Duration
@@ -90,6 +94,10 @@ fun pollUntil(
   }
 }
 
+/** The entries under [prefix] that are bound to a lease: what a recipe's holds, waiters, or registrations left. */
+fun Client.leasedUnder(prefix: String): List<KeyValue> =
+  getResponse(prefix, getOption { isPrefix(true) }).kvs.filter { it.lease > 0L }
+
 fun nonblockingThreads(
   threadCount: Int,
   waitLatch: CountDownLatch? = null,
@@ -146,6 +154,35 @@ fun <T> inBackground(block: () -> T): CompletableFuture<Result<T>> {
   val outcome = CompletableFuture<Result<T>>()
   thread(isDaemon = true) { outcome.complete(runCatching(block)) }
   return outcome
+}
+
+/** Runs [block] while another thread repeats [action], and fails if either does: for a race between the two. */
+fun whileRepeating(
+  action: () -> Unit,
+  block: () -> Unit,
+) {
+  val done = AtomicBoolean(false)
+  val repeating = inBackground { while (!done.load()) action() }
+  try {
+    block()
+  } finally {
+    done.store(true)
+  }
+  repeating.get(TEST_WAIT_LIMIT.inWholeSeconds, TimeUnit.SECONDS).getOrThrow()
+}
+
+/** A concurrent list whose only element leaves just after its size was read, as if another thread had removed it. */
+class LeavingList<T : Any> : CopyOnWriteArrayList<T>() {
+  override val size: Int get() = super.size.also { if (it == 1) clear() }
+}
+
+/** Sets this object's private field [name], for a state that a test can't bring about in time. */
+fun Any.replaceField(
+  name: String,
+  value: Any,
+) = javaClass.getDeclaredField(name).run {
+  isAccessible = true
+  set(this@replaceField, value)
 }
 
 /** A bounded [CountDownLatch.await]: fails, naming [what], if the latch is still closed after [timeout]. */

@@ -21,8 +21,10 @@ package io.etcd.recipes.cache
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
+import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.putValue
 import io.etcd.recipes.common.urls
+import io.etcd.recipes.common.whileRepeating
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldContainExactlyInAnyOrder
 import io.kotest.matchers.shouldBe
@@ -55,6 +57,21 @@ class PathChildrenCacheApiTests : StringSpec() {
         }
 
         client.deleteChildren(path)
+      }
+    }
+
+    "currentDataAsMap can be read while the only child comes and goes" {
+      connectToEtcd(urls) { client ->
+        client.deleteChildren(path)
+        PathChildrenCache(client, path).use { cache ->
+          cache.start(buildInitial = true)
+          whileRepeating({ cache.currentDataAsMap }) {
+            repeat(200) {
+              client.putValue("$path/only", "v")
+              client.deleteKey("$path/only")
+            }
+          }
+        }
       }
     }
 

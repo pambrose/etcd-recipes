@@ -18,9 +18,9 @@ whose re-read fails during recovery, a latch whose next term can't start, and a 
 whose lease dies in flight each used to leave an item, a thread, or a node stuck. All of them
 now recover or report the failure.
 
-**Outages don't hold you up.** While etcd is unreachable, closing a recipe ends its call in
-progress instead of waiting out the retries. Closing it, or releasing a lock, then takes no
-longer than about one lease TTL, however many leases it holds. A counted barrier's timeout covers
+**Outages don't hold you up.** While etcd is unreachable, closing a recipe no longer waits out
+the retries of its call in progress. Closing it, or releasing a lock, then takes no longer than
+about one lease TTL, however many leases it holds. A counted barrier's timeout covers
 the whole wait. A candidate that isn't allowed to write the leader key now reports `LOST` instead
 of looking healthy.
 

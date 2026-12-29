@@ -101,7 +101,7 @@ internal class ThreadHolds<H : ThreadHold> {
     }
 
   /** Loses every live hold, and returns those the caller must now give up in etcd. */
-  fun loseAll(): List<H> = live.values.toList().filter { hold -> lose(hold) }
+  fun loseAll(): List<H> = live.values.filter { hold -> lose(hold) }
 
   /** Takes back [hold], which was published but never handed to its thread, along with its loss if [lose] ran first. */
   fun withdraw(hold: H) {

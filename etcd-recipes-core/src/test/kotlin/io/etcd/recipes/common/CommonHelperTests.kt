@@ -27,6 +27,7 @@ import io.etcd.jetcd.options.LeaseOption
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Unit tests for the pure conversion / builder helpers in the `common` package.
@@ -50,6 +51,17 @@ class CommonHelperTests : StringSpec() {
         "String round-trips through asByteSequence/asString" {
             "hello".asByteSequence.asString shouldBe "hello"
             "".asByteSequence.asString shouldBe ""
+        }
+
+        // --- Snapshots ---
+        "a snapshot of a list or map is unharmed by its only element leaving meanwhile" {
+            LeavingList<String>().apply { add("only") }.snapshot() shouldBe ["only"]
+            val map =
+                object : ConcurrentHashMap<String, Int>() {
+                    override val size: Int get() = super.size.also { if (it == 1) clear() }
+                }
+            map["only"] = 1
+            map.snapshot() shouldBe emptyMap()
         }
 
         // --- PairUtils ---

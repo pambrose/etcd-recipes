@@ -33,6 +33,7 @@ import io.etcd.recipes.common.deleteKey
 import io.etcd.recipes.common.leaseGrant
 import io.etcd.recipes.common.leaseRevoke
 import io.etcd.recipes.common.putValue
+import io.etcd.recipes.common.replaceField
 import io.etcd.recipes.common.urls
 import io.etcd.recipes.common.watcher
 import io.etcd.recipes.counter.DistributedAtomicLong
@@ -345,13 +346,4 @@ class BugFixesTests : StringSpec() {
 
   private fun readSource(relativePath: String): String =
     java.nio.file.Files.readString(java.nio.file.Path.of(relativePath))
-
-  // Sets a private field, to swap a recipe's internal parts for mocks
-  private fun Any.replaceField(
-    name: String,
-    value: Any,
-  ) = javaClass.getDeclaredField(name).run {
-    isAccessible = true
-    set(this@replaceField, value)
-  }
 }

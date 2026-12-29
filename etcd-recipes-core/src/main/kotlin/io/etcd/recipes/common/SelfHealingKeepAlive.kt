@@ -34,12 +34,17 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.DurationUnit
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 private val logger = KotlinLogging.logger {}
+
+// How long close() waits for the healer's thread to finish
+private val HEALER_WAIT = 5.seconds
 
 /**
  * A keep-alive that survives lease expiry.
@@ -88,7 +93,7 @@ class SelfHealingKeepAlive internal constructor(
 
   // Set when a transient stream error was reported; the next renewal reports the recovery
   private val transientlySuspended = AtomicBoolean(false)
-  private val lock = Any() // guards registration + pendingAttempt against close() racing a heal
+  private val lock = Any() // guards lease, registration + pendingAttempt against close() racing a heal
 
   @Volatile
   private var lease: LeaseGrantResponse? = null
@@ -126,32 +131,60 @@ class SelfHealingKeepAlive internal constructor(
       client.leaseRevoke(granted, rpc)
       throw EstablishDeclinedException(granted.id)
     }
-    lease = granted
-    synchronized(lock) { registration = register(granted) }
+    val _ = keep(granted) // nobody can have closed it yet
   }
 
-  override fun close() = beginClose().await()
+  override fun close() {
+    val _ = beginClose().await()
+  }
 
-  /** [close], up to the wait for etcd to answer the lease's revoke. */
+  /**
+   * [close], up to its waits: for etcd to answer the lease's revoke, and for the healer, which may
+   * be running a listener, to finish.
+   */
   internal fun beginClose(): PendingClose {
     if (!closed.compareAndSet(false, true)) return PendingClose.DONE
     healRpcs.end()
-    synchronized(lock) {
-      pendingAttempt?.cancel(false)
-      registration?.close()
-      registration = null
-    }
+    val current =
+      synchronized(lock) {
+        pendingAttempt?.cancel(false)
+        registration?.close()
+        registration = null
+        lease
+      }
     healer.shutdown()
+    val revoke = current?.let { client.beginLeaseRevoke(it, rpc) } ?: PendingClose.DONE
+    val healerDeadline = deadlineIn(HEALER_WAIT)
+    return PendingClose {
+      awaitHealer(healerDeadline)
+      revoke.await()
+    }
+  }
+
+  private fun awaitHealer(deadline: ComparableTimeMark?) {
+    // close() from a listener on the healer can't wait for itself to finish
+    if (Thread.currentThread() === healerThread) return
     try {
-      // close() from a listener on the healer can't wait for itself to finish
-      if (Thread.currentThread() !== healerThread && !healer.awaitTermination(5, TimeUnit.SECONDS)) {
-        logger.warn { "Lease healer did not terminate within 5 seconds; a heal attempt may still be running" }
+      if (!healer.awaitTermination(deadline.timeLeft().inWholeMilliseconds, TimeUnit.MILLISECONDS)) {
+        logger.warn { "Lease healer did not terminate within $HEALER_WAIT; a heal attempt may still be running" }
       }
     } catch (e: InterruptedException) {
       Thread.currentThread().interrupt()
     }
-    return lease?.let { client.beginLeaseRevoke(it, rpc) } ?: PendingClose.DONE
   }
+
+  // Makes [granted] the lease to renew, and to revoke in the end. Returns false, and does neither,
+  // when close() came first: it didn't see this lease.
+  private fun keep(granted: LeaseGrantResponse): Boolean =
+    synchronized(lock) {
+      val isOpen = !closed.load()
+      if (isOpen) {
+        registration?.close()
+        lease = granted
+        registration = register(granted)
+      }
+      isOpen
+    }
 
   private fun register(granted: LeaseGrantResponse): CloseableClient =
     client.leaseClient.keepAlive(
@@ -251,15 +284,10 @@ class SelfHealingKeepAlive internal constructor(
         )
       val granted = healRpcs.awaitIn(granting) { granting.get() }
       if (!runEstablishForHeal(granted, expiredLeaseId)) return
-      synchronized(lock) {
-        if (closed.load()) {
-          client.leaseRevoke(granted, rpc)
-          return
-        }
-        registration?.close()
-        registration = register(granted)
+      if (!keep(granted)) {
+        client.leaseRevoke(granted, rpc)
+        return
       }
-      lease = granted
       healing = false
       healthy = true
       logger.info { "Lease healed: $expiredLeaseId -> ${granted.id} (attempt $attempt)" }
@@ -281,11 +309,7 @@ class SelfHealingKeepAlive internal constructor(
   private fun resumeIfStillAlive(expiredLeaseId: Long): Boolean {
     val current = lease?.takeIf { it.id == expiredLeaseId } ?: return false
     if (!renewOnce(expiredLeaseId)) return false
-    synchronized(lock) {
-      if (closed.load()) return true
-      registration?.close()
-      registration = register(current)
-    }
+    if (!keep(current)) return true
     healing = false
     healthy = true
     logger.info { "Lease $expiredLeaseId was still alive in etcd; resumed renewing it" }

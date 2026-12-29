@@ -34,6 +34,7 @@ import io.etcd.recipes.common.asPair
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.snapshot
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.watcher
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -214,7 +215,7 @@ class ServiceCache
   val instances: List<ServiceInstance>
     get() {
       checkCloseNotCalled()
-      return serviceMap.values.toList()
+      return serviceMap.values.snapshot()
     }
 
   fun addListenerForChanges(listener: ServiceCacheListener) {

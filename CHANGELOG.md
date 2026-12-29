@@ -63,6 +63,9 @@ Locks and semaphore:
 - `tryAcquire(timeout)` bounds the read that checks the permit count too. Releasing a hold won
   close to a `tryLock` or `tryAcquire` deadline gets the full RPC budget rather than what was
   left of the deadline, which could leave the lock held until its lease ran out.
+- Closing a mutex, read-write lock, or semaphore could throw if its only waiter or holder finished
+  at that moment. Whatever it still held then stayed locked, its lease renewed for as long as the
+  client was open.
 - `interruptOnLockLoss` and `interruptOnPermitLoss` no longer interrupt a thread that has
   released the hold in the meantime. Likewise, a leader that steps down is interrupted only
   while it is still in `takeLeadership`.
@@ -101,12 +104,10 @@ Waiting and recovery:
   about two seconds of its timeout.
 - While etcd is unreachable, `close()` no longer waits for the recipe's call in progress on
   another thread, which took about two and a half minutes with the default retries. It ends the
-  call, which then throws: `DistributedBarrier.setBarrier()` and `removeBarrier()`, registering
-  or updating a service, `ServiceDiscovery`'s queries, and the `start()` of `PathChildrenCache`
-  (in any mode), `NodeCache`, `ServiceCache`, `ServiceProvider`, `TransientKeyValue`, and
-  `LeaderObserver`. A thread in `DistributedBarrier.waitOnBarrier` is released, and the wait
-  returns false, even while it is waiting for etcd to answer. A
-  `DistributedPriorityQueue.enqueue` goes on without holding up `close()`.
+  calls listed under "Behavior changes to know about". A thread in
+  `DistributedBarrier.waitOnBarrier` is released, and the wait returns false, even while it is
+  waiting for etcd to answer. A `DistributedPriorityQueue.enqueue` goes on without holding up
+  `close()`.
 - A `PathChildrenCache` listener still handling `INITIALIZED` holds up `close()` for at most five
   seconds, and no listener is called after that.
 - Closing a recipe ends the re-creation of its key after a lost lease, and a cache's re-read after
@@ -116,6 +117,8 @@ Waiting and recovery:
   and releasing a lock or a permit took minutes. A recipe that holds several (a
   registry's services, a counted barrier's waiters, a lock's readers, a semaphore's permits)
   gives them up at the same time, where `close()` used to wait for each in turn.
+- Releasing a mutex, unregistering a service, and leaving a counted barrier each take one RPC
+  rather than two, unless the first fails.
 - A `LeaderLatch` whose next term failed to start left the election for good, and went on
   looking healthy. It now retries under its watch retry policy, and reports `SUSPENDED` until a
   term starts. It reports `LOST` if it does leave: the policy gave up, etcd refused it, or its
@@ -132,6 +135,11 @@ Caches, discovery, and flows:
 - `NodeCache` and `PathChildrenCache` can be closed without having been started, which also
   frees the latter's executor.
 - Queries on one `ServiceDiscovery` no longer wait for one another.
+- `ServiceCache.instances`, `ServiceProvider`'s selection from it, and
+  `PathChildrenCache.currentDataAsMap` could throw `NoSuchElementException` just as the last entry
+  went away.
+- Removing a recipe's only listener could make an event reported at that moment throw, on the
+  thread that reported it.
 - `ServiceDiscovery` reports its registrations' health as its own: a lease that couldn't be
   healed never showed in its `connectionState`, `isHealthy()`, or `exceptions`. The `LOST` it
   then reports ends when that service is registered again or unregistered.

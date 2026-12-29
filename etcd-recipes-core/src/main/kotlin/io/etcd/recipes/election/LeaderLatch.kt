@@ -25,6 +25,7 @@ import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.isClientClosed
 import io.etcd.recipes.common.isLastingRefusal
+import io.etcd.recipes.common.snapshot
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -295,11 +296,11 @@ class LeaderLatch
 
     @Suppress("TooGenericExceptionCaught")
     private inline fun notifyListeners(crossinline call: LeaderLatchListener.() -> Unit) {
-      val snapshot = listeners.toList()
+      val targets = listeners.snapshot()
       try {
         notifyExecutor.execute {
           withRecipeLoggingContext {
-            snapshot.forEach { listener ->
+            targets.forEach { listener ->
               try {
                 listener.call()
               } catch (e: Throwable) {
