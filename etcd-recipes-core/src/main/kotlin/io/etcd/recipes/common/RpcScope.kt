@@ -24,10 +24,10 @@ import java.util.concurrent.TimeoutException
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.time.Duration
 
-/** Ends an RPC, or the pause before its retry, whose [RpcScope] ended. */
+/** Ends an RPC, or the pause before its retry, whose [RpcScope] ended: what it was for is over. */
 internal class RpcEndedException(
   cause: Throwable? = null,
-) : EtcdRecipeRuntimeException("ended: what it was for is over", cause)
+) : EtcdRecipeRuntimeException("ended: the recipe was closed or has finished", cause)
 
 internal fun Throwable.isRpcEnded(): Boolean = causeChain().any { it is RpcEndedException }
 

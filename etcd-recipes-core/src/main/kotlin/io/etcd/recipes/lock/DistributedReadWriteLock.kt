@@ -175,7 +175,7 @@ constructor(
     override val isLocked: Boolean
       get() {
         checkCloseNotCalled()
-        return client.getChildrenKeys(lockPath, rpc = resilience.rpc).any { isEntryOf(it, side) }
+        return client.getChildrenKeys(lockPath, rpc = closableRpc).any { isEntryOf(it, side) }
       }
 
     override val holdCount: Int get() = holdsFor(side)[Thread.currentThread()]?.holdCount ?: 0
@@ -245,8 +245,8 @@ constructor(
     outer@ while (true) {
       checkCloseNotCalled()
       if (deadline.hasPassed()) return false
-      // A deadline bounds every RPC of the attempt, not just the wait
-      val bounded = resilience.within(deadline)
+      // A deadline bounds every RPC of the attempt, not just the wait, and close() ends them
+      val bounded = resilience.copy(rpc = closableRpc).within(deadline)
 
       val entryKey = "$entryParent${side.entryPrefix}$clientId:${randomId(TOKEN_LENGTH)}"
       // A write→read downgrade inherits the write entry's rank: see effectiveRank.

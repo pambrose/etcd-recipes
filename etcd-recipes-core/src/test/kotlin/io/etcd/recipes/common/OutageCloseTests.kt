@@ -28,6 +28,7 @@ import io.etcd.recipes.discovery.ServiceProvider
 import io.etcd.recipes.discovery.ServiceRegistry
 import io.etcd.recipes.election.LeaderObserver
 import io.etcd.recipes.keyvalue.TransientKeyValue
+import io.etcd.recipes.lock.DistributedMutex
 import io.etcd.recipes.lock.DistributedReadWriteLock
 import io.etcd.recipes.lock.DistributedSemaphore
 import io.kotest.assertions.withClue
@@ -35,13 +36,15 @@ import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldBeEmpty
 import io.kotest.matchers.shouldBe
 import kotlin.concurrent.atomics.AtomicReference
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
  * `close()` while etcd is unreachable:
  *
- * - it ends a call that is stuck in an RPC, instead of waiting for the monitor that call holds
- *   until its retries run out (about two and a half minutes with the default budget);
+ * - it ends a call that is stuck in an RPC, whose retries run out only after about two and a half
+ *   minutes with the default budget, rather than wait for the monitor that call holds, or leave the
+ *   call's thread stuck;
  * - what it has to give up in etcd takes one lease TTL in all, not one for each registration,
  *   waiter, or hold.
  */
@@ -128,6 +131,60 @@ class OutageCloseTests : StringSpec() {
         val observer = LeaderObserver(client, path)
         StuckCall(observer, client.beforeGet) { observer.start() }
       },
+      "a mutex's lock() that is granting its lease" to { client, path ->
+        val mutex = DistributedMutex(client, path, LOCK_TTL_SECS)
+        StuckCall(mutex, client.beforeLeaseGrant) { mutex.lock() }
+      },
+      "a mutex's tryLock()" to { client, path ->
+        val mutex = DistributedMutex(client, path, LOCK_TTL_SECS)
+        StuckCall(mutex, client.beforeLeaseGrant) { mutex.tryLock(1.minutes) }
+      },
+      "a mutex's isLocked" to { client, path ->
+        val mutex = DistributedMutex(client, path, LOCK_TTL_SECS)
+        StuckCall(mutex, client.beforeGet) { mutex.isLocked }
+      },
+      "a read lock's lock() that is granting its lease" to { client, path ->
+        val rwLock = DistributedReadWriteLock(client, path, LOCK_TTL_SECS)
+        StuckCall(rwLock, client.beforeLeaseGrant) { rwLock.readLock.lock() }
+      },
+      "a write lock's lock() that is writing its entry" to { client, path ->
+        val rwLock = DistributedReadWriteLock(client, path, LOCK_TTL_SECS)
+        StuckCall(rwLock, client.beforeTxn) { rwLock.writeLock.lock() }
+      },
+      "a write lock's lock() that is reading its place in line" to { client, path ->
+        val rwLock = DistributedReadWriteLock(client, path, LOCK_TTL_SECS)
+        StuckCall(rwLock, client.beforeGet) { rwLock.writeLock.lock() }
+      },
+      "a write lock's lock() that is checking on the reader ahead of it" to { client, path ->
+        val rwLock = DistributedReadWriteLock(client, path, LOCK_TTL_SECS)
+        blockingThreads(1) { rwLock.readLock.lock() }
+        StuckCall(rwLock, client.afterWatch) { rwLock.writeLock.lock() }
+      },
+      "a write lock's isLocked" to { client, path ->
+        val rwLock = DistributedReadWriteLock(client, path, LOCK_TTL_SECS)
+        StuckCall(rwLock, client.beforeGet) { rwLock.writeLock.isLocked }
+      },
+      "a semaphore's first acquire() that is checking the permit count" to { client, path ->
+        val semaphore = DistributedSemaphore(client, path, 1, LOCK_TTL_SECS)
+        StuckCall(semaphore, client.beforeTxn) { semaphore.acquire() }
+      },
+      "a semaphore's acquire() that is granting its lease" to { client, path ->
+        val semaphore = DistributedSemaphore(client, path, 1, LOCK_TTL_SECS)
+        StuckCall(semaphore, client.beforeLeaseGrant) { semaphore.acquire() }
+      },
+      "a semaphore's acquire() that is writing its entry" to { client, path ->
+        val semaphore = DistributedSemaphore(client, path, 1, LOCK_TTL_SECS)
+        semaphore.availablePermits() shouldBe 1 // which checks the permit count
+        StuckCall(semaphore, client.beforeTxn) { semaphore.acquire() }
+      },
+      "a semaphore's acquire() that is reading its place in line" to { client, path ->
+        val semaphore = DistributedSemaphore(client, path, 1, LOCK_TTL_SECS)
+        StuckCall(semaphore, client.beforeGet) { semaphore.acquire() }
+      },
+      "a semaphore's availablePermits()" to { client, path ->
+        val semaphore = DistributedSemaphore(client, path, 1, LOCK_TTL_SECS)
+        StuckCall(semaphore, client.beforeGet) { semaphore.availablePermits() }
+      },
     )
 
   private class Holder(
@@ -185,8 +242,9 @@ class OutageCloseTests : StringSpec() {
           withClue("it isn't a failure to report") { stuckCall.recipe.exceptions.shouldBeEmpty() }
           client.isUnreachable.store(false)
           withClue("it left a key behind") {
-            pollUntil(10.seconds) { etcd.getChildrenKeys(path).isEmpty() } shouldBe true
+            pollUntil(10.seconds) { etcd.leasedUnder(path).isEmpty() } shouldBe true
           }
+          etcd.deleteChildren(path)
         }
       }
     }
@@ -225,5 +283,8 @@ class OutageCloseTests : StringSpec() {
   private companion object {
     const val HOLDS = 4
     const val TTL_SECS = 4L
+
+    // Short, since an aborted acquisition gives up its lease, which takes this long in an outage
+    const val LOCK_TTL_SECS = 2L
   }
 }

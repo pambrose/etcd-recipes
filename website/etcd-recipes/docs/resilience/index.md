@@ -189,8 +189,8 @@ after the default budget's retries. Giving up a lease (closing a recipe, releasi
 limited to that lease's TTL: past that, etcd has dropped the lease by itself. A recipe that holds
 several leases gives them up at the same time.
 
-Closing a recipe doesn't wait for its RPCs on other threads. A `start()`, a registration, or a
-`ServiceDiscovery` query that is still waiting for etcd ends at once, by throwing
+Closing a recipe doesn't wait for its RPCs on other threads. A `start()`, a registration, a lock
+acquisition, or a `ServiceDiscovery` query that is still waiting for etcd is ended, by throwing
 `EtcdRecipeRuntimeException` (`registerService()` throws its usual `EtcdRecipeException`).
 
 ## Watch recovery

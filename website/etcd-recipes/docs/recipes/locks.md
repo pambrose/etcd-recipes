@@ -315,7 +315,8 @@ permit was lost since. A lost permit nobody releases makes a later `release()` f
 thread return `false` and leave its own permit held.
 
 `close()` aborts acquisitions in flight: one that `close()` lands on throws rather than
-acquiring on a closed recipe. That holds for locks too.
+acquiring on a closed recipe. That holds for locks too. The thread gives up its lease first, which
+takes up to the lease's TTL if etcd is unreachable.
 
 ```kotlin
 --8<-- "kotlin/website/locks/SemaphoreSnippets.kt:permit-lost"

@@ -144,7 +144,7 @@ class DistributedMutex
       checkCloseNotCalled()
       // Advisory: any entry under the prefix implies a granted holder (waiters
       // included transiently for the ms until a timed-out attempt's revoke lands).
-      return client.getChildCount(lockPath, resilience.rpc) > 0L
+      return client.getChildCount(lockPath, closableRpc) > 0L
     }
 
   override val holdCount: Int get() = holds[Thread.currentThread()]?.holdCount ?: 0
@@ -202,7 +202,7 @@ class DistributedMutex
       val attempt = Attempt(me)
       // The lease is kept alive from grant, through the server-side wait, and
       // across the hold; its fatal callback drives both mid-wait aborts and
-      // lock-lost while holding. A deadline bounds the grant too.
+      // lock-lost while holding. A deadline bounds the grant too, and close() ends it.
       val lease =
         untilDeadline(deadline) {
           AcquisitionLease(
@@ -215,7 +215,7 @@ class DistributedMutex
             },
             onResumed = { leaseId -> reportLeaseEvent(LeaseEvent.Restored(leaseId, leaseId)) },
             onFatal = { cause -> onAttemptFatal(attempt, cause) },
-            grantRpc = resilience.rpc.within(deadline),
+            grantRpc = closableRpc.within(deadline),
           )
         } ?: return false // time ran out during the grant
       attempts += attempt
