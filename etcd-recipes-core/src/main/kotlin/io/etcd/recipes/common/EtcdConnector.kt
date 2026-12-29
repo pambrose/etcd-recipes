@@ -34,6 +34,7 @@ import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.plusAssign
+import kotlin.time.ComparableTimeMark
 
 open class EtcdConnector(
   protected val client: Client,
@@ -63,7 +64,25 @@ open class EtcdConnector(
    * [rpc] for a read that may also be made on a closed recipe: [close] ends one that is in progress,
    * as with [closableRpc], but not one that starts later.
    */
-  internal fun untilClosed(rpc: RpcResilience): RpcResilience = if (isClosed) rpc else rpc.until(closableRpcs)
+  internal fun untilClosed(rpc: RpcResilience): RpcResilience =
+    if (closableRpcs.hasEnded) rpc else rpc.until(closableRpcs)
+
+  /**
+   * [call], an RPC on behalf of something bounded by [deadline], which gets what is left of its time
+   * (at least [MIN_RPC]) instead of the whole budget of [closableRpc], and is for the same RPCs as
+   * that. Throws [DeadlinePassedException] when it goes unanswered past the deadline: time ran out,
+   * which isn't a failure.
+   */
+  internal inline fun <T> rpcWithin(
+    deadline: ComparableTimeMark?,
+    call: (RpcResilience) -> T,
+  ): T =
+    try {
+      call(closableRpc.within(deadline, MIN_RPC))
+    } catch (e: EtcdRecipeRuntimeException) {
+      if (deadline.hasPassed() && e.isRetriableRpcFailure()) throw DeadlinePassedException(e)
+      throw e
+    }
 
   protected fun checkCloseNotCalled() {
     if (closeCalled.load()) throw EtcdRecipeRuntimeException("close() already called")

@@ -233,6 +233,22 @@ class OutageCloseTests : StringSpec() {
         queue.enqueue("job")
         StuckCall(queue, client.beforeLeaseGrant) { queue.receive() }
       },
+      "a receive() that is moving a delayed item to the queue" to { client, path ->
+        client.putValue("$path/delayed/0-job", "job")
+        val queue = DistributedWorkQueue(client, path)
+        StuckCall(queue, client.beforeTxn) { queue.receive() }
+      },
+      "a receive() that is reclaiming an orphan" to { client, path ->
+        client.putValue("$path/claimed/job", "job")
+        val queue = DistributedWorkQueue(client, path)
+        StuckCall(queue, client.beforeTxn) { queue.receive() }
+      },
+      "a receive() that is dead-lettering an item" to { client, path ->
+        client.putValue("$path/items/job", "job")
+        client.putValue("$path/attempts/job", WorkQueueConfig().maxDeliveries)
+        val queue = DistributedWorkQueue(client, path)
+        StuckCall(queue, client.beforeTxn) { queue.receive() }
+      },
       "a work queue's deadLetters()" to { client, path ->
         val queue = DistributedWorkQueue(client, path)
         StuckCall(queue, client.beforeGet) { queue.deadLetters() }
@@ -366,30 +382,26 @@ class OutageCloseTests : StringSpec() {
       }
     }
 
-    // One outage for all of them, since each takes as long as an RPC may
+    // All at the same time, since each takes as long as an RPC may
     "close() doesn't end a write whose outcome matters" {
       connectToEtcd(urls) { etcd ->
         etcd.deleteChildren("$base/sent")
-        val prepared =
+        val checks =
           sentWrites.entries.mapIndexed { index, (name, prepare) ->
-            val client = HookedClient(etcd)
-            Triple(name, client, prepare(client, "$base/sent/$index"))
+            inBackground {
+              val client = HookedClient(etcd)
+              val stuckCall = prepare(client, "$base/sent/$index")
+              val stuck = client.unreachableFrom(stuckCall.from)
+              val outcome = inBackground(stuckCall.call)
+              stuck.awaitOrFail(10.seconds, name)
+              Thread.sleep(200) // let the write be sent
+              stuckCall.recipe.close()
+              withClue("close() ended $name") {
+                outcome.get(10, TimeUnit.SECONDS).exceptionOrNull().shouldNotBeNull().isRpcEnded() shouldBe false
+              }
+            }
           }
-        val calls =
-          prepared.map { (name, client, stuckCall) ->
-            val stuck = client.unreachableFrom(stuckCall.from)
-            val outcome = inBackground(stuckCall.call)
-            stuck.awaitOrFail(10.seconds, name)
-            name to outcome
-          }
-        Thread.sleep(200) // let the writes be sent
-        val closing = prepared.map { (_, _, stuckCall) -> inBackground { stuckCall.recipe.close() } }
-        closing.forEach { it.get().getOrThrow() }
-        val ended =
-          calls.filter { (_, outcome) ->
-            outcome.get(10, TimeUnit.SECONDS).exceptionOrNull().shouldNotBeNull().isRpcEnded()
-          }
-        ended.map { (name, _) -> name }.shouldBeEmpty()
+        checks.forEach { it.get(30, TimeUnit.SECONDS).getOrThrow() }
         etcd.deleteChildren("$base/sent")
       }
     }
@@ -401,16 +413,10 @@ class OutageCloseTests : StringSpec() {
         val client = HookedClient(etcd)
         val queue = DistributedWorkQueue(client, path, SHORT_CLAIMS)
         queue.enqueue("job")
-        val stuck = CountDownLatch(1)
         client.loseNextTxnResponse.store(true)
-        client.beforeTxn.store {
-          client.beforeGet.store {
-            client.isUnreachable.store(true)
-            stuck.countDown()
-          }
-        }
+        client.beforeTxn.store { client.unreachableFrom(client.beforeGet) } // from the claim's re-read
         val outcome = inBackground { queue.receive() }
-        stuck.awaitOrFail(10.seconds, "the claim's re-read")
+        withClue("the claim wasn't re-read") { pollUntil(10.seconds) { client.isUnreachable.load() } shouldBe true }
         Thread.sleep(200) // let it go unanswered
         withClue("close() waited for it") { finishesWithin(10) { queue.close() } shouldBe true }
         withClue("it outlived close()") { pollUntil(5.seconds) { outcome.isDone } shouldBe true }
@@ -424,21 +430,39 @@ class OutageCloseTests : StringSpec() {
       }
     }
 
-    "close() doesn't report the reclaim sweep that it ends" {
+    // It ends the sweep's RPC and then interrupts its thread, which may notice either one first
+    "close() doesn't report the reclaim sweep that it stops" {
+      val stalls =
+        mapOf<String, (HookedClient) -> Unit>(
+          "ended-rpc" to { client -> client.isUnreachable.store(true) },
+          "interrupt" to { Thread.sleep(10_000) },
+        )
       connectToEtcd(urls) { etcd ->
-        val path = "$base/ended-sweep"
-        etcd.deleteChildren(path)
-        val client = HookedClient(etcd)
-        val config = WorkQueueConfig(visibilityTimeoutSecs = SHORT_TTL_SECS, sweepInterval = 500.milliseconds)
-        val queue = DistributedWorkQueue(client, path, config)
-        queue.enqueue("job")
-        queue.receive(10.seconds).shouldNotBeNull().ack() shouldBe true // starts the sweeper
-        client.unreachableFrom(client.beforeGet).awaitOrFail(10.seconds, "a sweep")
-        Thread.sleep(200) // let its read go unanswered
-        withClue("close() waited for it") { finishesWithin(10) { queue.close() } shouldBe true }
-        Thread.sleep(500)
-        queue.exceptions.shouldBeEmpty()
-        etcd.deleteChildren(path)
+        for ((name, stall) in stalls) {
+          val path = "$base/stopped-sweep/$name"
+          etcd.deleteChildren(path)
+          val client = HookedClient(etcd)
+          val config = WorkQueueConfig(visibilityTimeoutSecs = SHORT_TTL_SECS, sweepInterval = 100.milliseconds)
+          val queue = DistributedWorkQueue(client, path, config)
+          queue.enqueue("job")
+          queue.receive(10.seconds).shouldNotBeNull().ack() shouldBe true // starts the sweeper
+          val sweeping = CountDownLatch(1)
+          client.beforeGet.store {
+            sweeping.countDown()
+            stall(client)
+          }
+          sweeping.awaitOrFail(10.seconds, "a sweep")
+          Thread.sleep(200) // let it stall
+          client.isUnreachable.store(false) // so that close() can revoke the consumer lease
+          withClue("close() waited for it") { finishesWithin(10) { queue.close() } shouldBe true }
+          withClue("the sweeper is still running") {
+            pollUntil(5.seconds) {
+              Thread.getAllStackTraces().keys.none { it.name == "workqueue-sweeper[$path]" }
+            } shouldBe true
+          }
+          withClue("a sweep stopped by its $name was reported") { queue.exceptions.shouldBeEmpty() }
+          etcd.deleteChildren(path)
+        }
       }
     }
 

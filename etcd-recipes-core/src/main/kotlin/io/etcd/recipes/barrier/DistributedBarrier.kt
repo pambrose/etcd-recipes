@@ -41,7 +41,6 @@ import io.etcd.recipes.common.isWaitOver
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.recheckUntilAnswered
 import io.etcd.recipes.common.recipeKeepAlive
-import io.etcd.recipes.common.rpcWithin
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
 import io.etcd.recipes.common.watchOption
@@ -98,11 +97,11 @@ constructor(
 
   // Raw read, deliberately without checkCloseNotCalled(). It runs on the waiter and
   // watch-dispatcher threads, where a concurrent close() must cancel the wait rather
-  // than blow it up. close() does not close the client, so it stays valid afterward.
+  // than blow it up: it ends this read, which waitOnBarrier turns into false.
   // The public isBarrierSet() keeps the check.
   // A timed wait's reads are bounded by its [deadline].
   private fun barrierKeyPresent(deadline: ComparableTimeMark? = null): Boolean =
-    rpcWithin(closableRpc, deadline) { rpc -> client.isKeyPresent(barrierPath, rpc) }
+    rpcWithin(deadline) { rpc -> client.isKeyPresent(barrierPath, rpc) }
 
   fun isBarrierSet(): Boolean {
     checkCloseNotCalled()
@@ -228,7 +227,7 @@ constructor(
       // watch-establishment window (between this probe and the watch going live)
       // is still delivered; the pre-live recheck below is then only a fast path.
       val startProbe =
-        rpcWithin(closableRpc, deadline) { rpc ->
+        rpcWithin(deadline) { rpc ->
           client.getResponse(barrierPath, getOption { withCountOnly(true) }, rpc)
         }
       val barrierPresentAtStart = startProbe.count > 0L

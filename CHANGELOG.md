@@ -89,7 +89,9 @@ Queues:
 - Queue keys are formatted the same way whatever the JVM's default locale. Under one with its
   own digits, such as Arabic, items sorted out of order.
 - `poll(timeout)` and `receive(timeout)` bound their reads by the timeout, so they return close
-  to it when etcd stops answering, not after the whole RPC retry budget.
+  to it when etcd stops answering, not after the whole RPC retry budget. The writes with which a
+  `receive(timeout)` tidies its queue are bounded too: moving a delayed item into it, reclaiming an
+  orphan, and dead-lettering.
 
 Waiting and recovery:
 
@@ -114,10 +116,10 @@ Waiting and recovery:
   waiting for etcd to answer. A `DistributedPriorityQueue.enqueue` that has sent its item goes on
   without holding up `close()`.
 - While etcd is unreachable, a thread that is reading a queue, a counter, or a counted barrier's
-  `waiterCount` gives up as soon as another thread closes it. It could stay stuck for about two and
-  a half minutes after `close()` had returned. A write that has been sent (a take, a claim, an
-  enqueue, an `ack()`, a counter update) isn't ended, or an item could be lost: it takes at most one
-  attempt, 30 seconds by default.
+  `waiterCount`, or tidying a work queue, gives up as soon as another thread closes it. It could
+  stay stuck for about two and a half minutes after `close()` had returned. A write whose outcome
+  matters (a take, a claim, an enqueue, an `ack()`, a counter update) isn't ended once it is sent,
+  or an item could be lost: it takes at most one attempt, 30 seconds by default.
 - Closing a `DistributedWorkQueue` during an outage no longer adds the reclaim sweep that it stops
   to `exceptions`.
 - A `PathChildrenCache` listener still handling `INITIALIZED` holds up `close()` for at most five

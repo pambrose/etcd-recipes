@@ -19,6 +19,7 @@
 package io.etcd.recipes.queue
 
 import io.etcd.jetcd.ByteSequence
+import io.etcd.jetcd.Client
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.HookedClient
 import io.etcd.recipes.common.IntCodec
@@ -247,6 +248,36 @@ class QueueItemSafetyTests : StringSpec() {
           }
           withClue("receive threw ${received!!.exceptionOrNull()}") { received.isSuccess shouldBe true }
           received.getOrNull() shouldBe null
+        }
+      }
+    }
+
+    "a bounded receive returns by its deadline when etcd doesn't answer its housekeeping" {
+      val leftovers =
+        mapOf<String, (Client, String) -> Unit>(
+          "moving a delayed item to the queue" to { etcd, path -> etcd.putValue("$path/delayed/0-job", "job") },
+          "reclaiming an orphan" to { etcd, path -> etcd.putValue("$path/claimed/job", "job") },
+          "dead-lettering an item" to { etcd, path ->
+            etcd.putValue("$path/items/job", "job")
+            etcd.putValue("$path/attempts/job", WorkQueueConfig().maxDeliveries)
+          },
+        )
+      connectToEtcd(urls) { etcd ->
+        for ((name, leave) in leftovers) {
+          val path = "$base/housekeeping"
+          etcd.deleteChildren(path)
+          leave(etcd, path)
+          val client = HookedClient(etcd)
+          client.beforeTxn.store { client.hangKv.store(true) }
+          DistributedWorkQueue(client, path).use { queue ->
+            var received: Result<DistributedWorkQueue.WorkItem?>? = null
+            withClue("receive(300 ms) outlived its deadline while $name") {
+              finishesWithin(8) { received = runCatching { queue.receive(300.milliseconds) } } shouldBe true
+            }
+            withClue("receive threw ${received!!.exceptionOrNull()}") { received.isSuccess shouldBe true }
+            received.getOrNull() shouldBe null
+          }
+          etcd.deleteChildren(path)
         }
       }
     }

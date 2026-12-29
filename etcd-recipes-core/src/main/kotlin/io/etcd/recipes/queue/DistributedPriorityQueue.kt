@@ -129,7 +129,8 @@ class DistributedPriorityQueue
 
   // A priority's keys are numbered, and restart once it empties, so an enqueue can reuse the key
   // of an item that a cancelled receive is about to put back. That item then goes to the end of
-  // its priority. That has to work once this queue is closed too, or the item is lost.
+  // its priority. Not under closableRpc: close() must neither prevent nor end this, or the item is
+  // lost.
   override fun reinsert(
     takenKey: String,
     value: ByteSequence,
