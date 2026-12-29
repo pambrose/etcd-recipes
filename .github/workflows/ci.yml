@@ -44,8 +44,10 @@ jobs:
     # The Testcontainers suite usually takes 28-31 min on a 2-core runner, and has
     # taken 40 on a slow one. It's slow by nature (forkEvery=1, a container per
     # fault-injection class), so give it real headroom, or the job is killed with
-    # every test passing. Keep this above the test task's timeout in build.gradle.kts.
-    timeout-minutes: 60
+    # every test passing. Keep this 10 min above the test task's timeout in
+    # build.gradle.kts: about 3 min go by before that starts, and a hung run needs the
+    # rest to upload its test reports.
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -126,7 +126,7 @@ subprojects {
     tasks.named<Test>("test") {
         useJUnitPlatform()
         // Backstop for a hang no bounded wait covers (the test helpers fail a stuck latch
-        // after TEST_WAIT_LIMIT). Under CI's 60-minute job timeout, so a hung run fails this
+        // after TEST_WAIT_LIMIT). Under CI's 65-minute job timeout, so a hung run fails this
         // task and still uploads its test reports instead of being cancelled without them.
         timeout.set(java.time.Duration.ofMinutes(55))
         // -PskipLincheck (CI) leaves out the Lincheck model checks: they're CPU-heavy, and on a
