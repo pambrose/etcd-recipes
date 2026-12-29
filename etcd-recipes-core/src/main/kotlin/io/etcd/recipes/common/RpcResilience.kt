@@ -47,7 +47,7 @@ class RpcResilience
   ) {
     fun withMetrics(metrics: EtcdMetrics): RpcResilience = withBudget(metrics = metrics)
 
-    // How long an attempt starting now may take at most, for a budget bounded by a deadline
+    // The timeout for an attempt starting now, for a budget bounded by a deadline (see within)
     private var attemptLimit: (() -> Duration)? = null
 
     /** What these RPCs are part of, whose end ends them; null when nothing does. The suspending RPCs ignore it. */
@@ -56,7 +56,7 @@ class RpcResilience
 
     /** The timeout for an attempt that starts now: [operationTimeout], or less when a deadline is near. */
     internal val attemptTimeout: Duration
-      get() = attemptLimit?.let { limit -> minOf(operationTimeout, limit()) } ?: operationTimeout
+      get() = attemptLimit?.invoke() ?: operationTimeout
 
     // Here rather than at its callers in Deadlines.kt: with a constructor call in a file compiled
     // before this one, Kotlin 2.5.0 leaves out some of the constructor's @JvmOverloads variants,

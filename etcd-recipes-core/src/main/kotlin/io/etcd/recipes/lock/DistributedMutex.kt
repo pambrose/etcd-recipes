@@ -25,13 +25,16 @@ import io.etcd.jetcd.lock.LockResponse
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.LeaseEvent
+import io.etcd.recipes.common.PendingClose
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.asString
+import io.etcd.recipes.common.forCleanup
 import io.etcd.recipes.common.getChildCount
 import io.etcd.recipes.common.hasPassed
 import io.etcd.recipes.common.isLeaseNotFound
 import io.etcd.recipes.common.isRetriableRpcFailure
+import io.etcd.recipes.common.orElse
 import io.etcd.recipes.common.pauseWithin
 import io.etcd.recipes.common.unlock
 import io.etcd.recipes.common.untilDeadline
@@ -45,6 +48,7 @@ import kotlin.concurrent.atomics.AtomicReference
 import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 /**
@@ -160,7 +164,7 @@ class DistributedMutex
   override fun unlock(): Boolean =
     when (val release = holds.release(Thread.currentThread())) {
       is Release.Last -> {
-        releaseHold(release.hold)
+        val _ = beginRelease(release.hold).await()
         true
       }
 
@@ -343,21 +347,20 @@ class DistributedMutex
     }
   }
 
-  private fun releaseHold(data: LockData) {
+  private fun beginRelease(data: LockData): PendingClose {
     // The hold is over: a fatal event for its lease from now on is stale
     data.attempt.phase.store(Phase.DEAD)
     resilience.metrics.recordLockHold(lockPath, data.acquiredAt.elapsedNow())
-    // Prompt FIFO handoff via the unlock RPC; the revoke below is belt-and-braces
-    // (it deletes the ownership key even if the unlock RPC failed).
-    runCatching { client.unlock(data.ownershipKey.asString, resilience.rpc) }
-      .onFailure { e -> logger.debug(e) { "unlock RPC failed for $lockPath; revoke will release" } }
-    data.acquisitionLease.close()
+    // The revoke deletes the ownership key, which hands the lock over. Neither call goes on once
+    // the lease, which is no longer renewed, would have expired.
+    val unlockRpc = resilience.rpc.forCleanup(leaseTtlSecs.seconds)
+    return data.acquisitionLease.beginClose().orElse { client.unlock(data.ownershipKey.asString, unlockRpc) }
   }
 
   override fun doClose() {
     // Abort in-flight waits first, so an attempt about to win can't publish a hold after
     // the holds below are drained; each attempt's finally revokes its lease.
-    attempts.toList().forEach { attempt ->
+    attempts.forEach { attempt ->
       if (attempt.phase.compareAndSet(Phase.WAITING, Phase.DEAD)) {
         attempt.future?.completeExceptionally(
           EtcdRecipeRuntimeException("Lock attempt on $lockPath aborted by close()"),
@@ -366,7 +369,7 @@ class DistributedMutex
     }
     // Then release every thread's hold, recorded as lost so its owner's later unlock()
     // returns false instead of throwing. Never blocks on user threads.
-    holds.loseAll { data -> releaseHold(data) }
+    holds.loseAll().closeTogether { data -> beginRelease(data) }
     lockLostListeners.clear()
   }
 

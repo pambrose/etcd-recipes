@@ -18,13 +18,10 @@
 
 package io.etcd.recipes.coroutines
 
-import io.etcd.jetcd.Client
-import io.etcd.jetcd.KeyValue
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
-import io.etcd.recipes.common.getOption
-import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.leasedUnder
 import io.etcd.recipes.common.urls
 import io.etcd.recipes.lock.DistributedMutex
 import io.etcd.recipes.lock.DistributedSemaphore
@@ -58,11 +55,6 @@ import kotlin.time.Duration.Companion.seconds
  */
 class SuspendHoldLossTests : StringSpec() {
   private val base = "/coroutines/${javaClass.simpleName}"
-
-  private fun leasedUnder(
-    client: Client,
-    prefix: String,
-  ): List<KeyValue> = client.getResponse(prefix, getOption { isPrefix(true) }).kvs.filter { it.lease > 0L }
 
   init {
     "a restored item keeps its place in a priority queue" {
@@ -134,7 +126,7 @@ class SuspendHoldLossTests : StringSpec() {
                 }
               }
             withTimeout(10.seconds) { started.await() }
-            client.leaseClient.revoke(leasedUnder(client, path).single().lease).get()
+            client.leaseClient.revoke(client.leasedUnder(path).single().lease).get()
             val outcome = withTimeout(20.seconds) { holder.await() }
             withClue("outcome: $outcome") { (outcome.exceptionOrNull() is HoldLostException) shouldBe true }
           }
@@ -162,7 +154,7 @@ class SuspendHoldLossTests : StringSpec() {
                 }
               }
             withTimeout(10.seconds) { started.await() }
-            client.leaseClient.revoke(leasedUnder(client, path).single().lease).get()
+            client.leaseClient.revoke(client.leasedUnder(path).single().lease).get()
             withTimeout(20.seconds) { holder.await() } shouldBe "finished"
           }
         }
@@ -192,7 +184,7 @@ class SuspendHoldLossTests : StringSpec() {
                 }
               }
             withTimeout(10.seconds) { bothHeld.await() }
-            client.leaseClient.revoke(leasedUnder(client, "$path/holders").first().lease).get()
+            client.leaseClient.revoke(client.leasedUnder("$path/holders").first().lease).get()
             val lostOne = withTimeout(20.seconds) {
               kotlinx.coroutines.selects.select {
                 holders.forEach { h ->

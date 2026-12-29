@@ -27,6 +27,7 @@ import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.nonblockingThreads
 import io.etcd.recipes.common.pollUntil
 import io.etcd.recipes.common.urls
+import io.etcd.recipes.common.whileRepeating
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.shouldBe
@@ -36,6 +37,23 @@ import kotlin.time.Duration.Companion.seconds
 
 class ServiceCacheTests : StringSpec() {
   init {
+    "instances can be read while the only one comes and goes" {
+      connectToEtcd(urls) { client ->
+        val service = ServiceInstance("LoneService", TestPayload(0).toJson())
+        withServiceDiscovery(client, "/discovery/ServiceCacheTests-lone") {
+          withServiceCache(service.name) {
+            start()
+            whileRepeating({ instances }) {
+              repeat(200) {
+                registerService(service)
+                unregisterService(service)
+              }
+            }
+          }
+        }
+      }
+    }
+
     "serviceCacheTest" {
       val path = "/discovery/ServiceCacheTests"
       val threadCount = 10

@@ -85,15 +85,37 @@ fun Client.leaseGrant(
  * The operation timeout applies so cleanup paths cannot park forever, and so does the lease's
  * TTL: past that, a lease nobody renews is gone anyway.
  */
-@Suppress("TooGenericExceptionCaught")
 @JvmOverloads
 fun Client.leaseRevoke(
   lease: LeaseGrantResponse,
   rpc: RpcResilience = RpcResilience.DEFAULT,
 ) {
-  try {
-    awaitRpc(rpc.forCleanup(lease.ttl.seconds), "leaseRevoke(${lease.id})", leaseClient.revoke(lease.id))
-  } catch (e: Throwable) {
-    logger.debug(e) { "leaseRevoke(${lease.id}) failed; lease will expire on TTL" }
+  val _ = beginLeaseRevoke(lease, rpc).await()
+}
+
+/**
+ * Sends the revoke of [leaseRevoke], and leaves the wait for its answer to the caller. One that
+ * fails is retried during that wait if [retryPolicy] says so, but not once the lease would have
+ * expired.
+ */
+@Suppress("TooGenericExceptionCaught")
+internal fun Client.beginLeaseRevoke(
+  lease: LeaseGrantResponse,
+  rpc: RpcResilience,
+  retryPolicy: RetryPolicy = RetryPolicy.never,
+): PendingClose {
+  val cleanupRpc = rpc.withBudget(retryPolicy).forCleanup(lease.ttl.seconds)
+  val sent = runCatching { leaseClient.revoke(lease.id) }
+  return PendingClose {
+    var attempts = 0
+    try {
+      retryRpc(cleanupRpc, "leaseRevoke(${lease.id})") {
+        if (attempts++ == 0) sent.getOrThrow() else leaseClient.revoke(lease.id)
+      }
+      true
+    } catch (e: Throwable) {
+      logger.debug(e) { "leaseRevoke(${lease.id}) failed; lease will expire on TTL" }
+      false
+    }
   }
 }

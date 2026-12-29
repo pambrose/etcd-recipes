@@ -216,7 +216,7 @@ constructor(
     // The hold is over: a fatal event for its lease from now on is stale
     data.attempt.phase.store(Phase.DEAD)
     resilience.metrics.recordLockHold(lockPath, data.acquiredAt.elapsedNow())
-    data.lease.close() // revoke (retried) deletes the entry, waking successors
+    data.lease.close() // the revoke deletes the entry, waking successors
   }
 
   @Suppress(
@@ -488,12 +488,12 @@ constructor(
   override fun doClose() {
     // Abort in-flight waits first, so an attempt about to win can't publish a hold after
     // the holds below are drained.
-    attempts.toList().forEach { attempt ->
+    attempts.forEach { attempt ->
       if (attempt.phase.compareAndSet(Phase.WAITING, Phase.DEAD)) {
         attempt.wake.load()?.countDown()
       }
     }
-    [readHolds, writeHolds].forEach { holds -> holds.loseAll { data -> data.lease.close() } }
+    (readHolds.loseAll() + writeHolds.loseAll()).closeTogether { data -> data.lease.beginClose() }
     readLostListeners.clear()
     writeLostListeners.clear()
   }

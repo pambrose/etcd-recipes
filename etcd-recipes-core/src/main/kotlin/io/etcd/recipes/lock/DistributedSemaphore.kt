@@ -205,7 +205,7 @@ constructor(
 
   private fun releaseHold(data: PermitData): Boolean {
     resilience.metrics.recordLockHold(semaphorePath, data.acquiredAt.elapsedNow())
-    data.lease.close() // revoke (retried) deletes the entry, waking waiters
+    data.lease.close() // the revoke deletes the entry, waking waiters
     return true
   }
 
@@ -474,18 +474,16 @@ constructor(
   override fun doClose() {
     // Abort in-flight waits first, so an attempt about to be admitted can't publish a hold
     // after the holds below are drained.
-    attempts.toList().forEach { attempt ->
+    attempts.forEach { attempt ->
       if (attempt.phase.compareAndSet(Phase.WAITING, Phase.DEAD)) {
         attempt.wake.load()?.countDown()
       }
     }
-    while (true) {
-      val data =
-        lostPermits.atomically {
-          holds.pollFirst()?.also { lostPermits.record(it.owner, it) }
-        } ?: break
-      data.lease.close()
-    }
+    val lost =
+      lostPermits.atomically {
+        generateSequence { holds.pollFirst() }.onEach { lostPermits.record(it.owner, it) }.toList()
+      }
+    lost.closeTogether { data -> data.lease.beginClose() }
     lostListeners.clear()
   }
 

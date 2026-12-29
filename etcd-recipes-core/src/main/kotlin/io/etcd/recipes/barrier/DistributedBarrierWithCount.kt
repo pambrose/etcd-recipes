@@ -30,12 +30,12 @@ import io.etcd.jetcd.options.GetOption
 import io.etcd.jetcd.watch.WatchEvent.EventType.DELETE
 import io.etcd.jetcd.watch.WatchEvent.EventType.PUT
 import io.etcd.recipes.barrier.DistributedBarrierWithCount.Companion.defaultClientId
-import io.etcd.recipes.common.DeadlinePassedException
 import io.etcd.recipes.common.EstablishDeclinedException
 import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeException
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.MIN_RPC
+import io.etcd.recipes.common.PendingClose
 import io.etcd.recipes.common.ResilienceConfig
 import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.SelfHealingKeepAlive
@@ -57,6 +57,7 @@ import io.etcd.recipes.common.idempotentTransaction
 import io.etcd.recipes.common.isRpcEnded
 import io.etcd.recipes.common.isWaitOver
 import io.etcd.recipes.common.mayHaveLostEvents
+import io.etcd.recipes.common.orElse
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.recheckUntilAnswered
 import io.etcd.recipes.common.recipeKeepAlive
@@ -110,8 +111,8 @@ constructor(
 
   // Cancellation hooks of the in-flight waitOnBarrier calls, so close() can unblock
   // every waiting thread (not just the latest) instead of leaving them parked. Each
-  // hook marks its wait cancelled and releases that waiter's keep-alive and key.
-  private val activeWaiters = ConcurrentHashMap.newKeySet<() -> Unit>()
+  // hook marks its wait cancelled and begins to release that waiter's keep-alive and key.
+  private val activeWaiters = ConcurrentHashMap.newKeySet<() -> PendingClose>()
 
   init {
     require(barrierPath.isNotEmpty()) { "Barrier path cannot be empty" }
@@ -242,20 +243,22 @@ constructor(
     val myWaitingPath = roundPath(round).appendToPath(uniqueToken)
     val waitingPrefix = roundPath(round).ensureSuffix("/")
 
-    fun closeKeepAlive() {
+    fun beginCloseKeepAlive(): PendingClose {
       // Atomically claim the keep-alive client so it is closed exactly once across the
       // waiter / watch-dispatcher / close() threads: whoever exchanges the non-null ref
       // is the unique closer. Driving idempotency off the exchange (rather than a
       // check-then-act on keepAliveClosed) also closes the leak where a close() that
       // arrived before the client was assigned would flip keepAliveClosed and strand
       // the just-created client. keepAliveClosed stays purely the wait/signal flag.
-      keepAliveLease.exchange(null)?.let { kac ->
-        kac.close()
-        // Only matters when the revoke failed, and then only until the lease expires
-        val cleanupRpc = resilience.rpc.within(deadline, MIN_RPC).forCleanup(leaseTtlSecs.seconds)
-        val _ = runCatching { client.deleteKey(myWaitingPath, cleanupRpc) }
-      }
-      keepAliveClosed.set(true)
+      val deleteRpc = resilience.rpc.within(deadline, MIN_RPC).forCleanup(leaseTtlSecs.seconds)
+      val closing =
+        keepAliveLease.exchange(null)?.beginClose()?.orElse { client.deleteKey(myWaitingPath, deleteRpc) }
+          ?: PendingClose.DONE
+      return PendingClose { closing.await().also { keepAliveClosed.set(true) } }
+    }
+
+    fun closeKeepAlive() {
+      val _ = beginCloseKeepAlive().await()
     }
 
     fun checkWaiterCount() {
@@ -292,14 +295,16 @@ constructor(
     }
 
     // Register a cancellation hook so close() can unblock this waiter.
-    val cancelWait: () -> Unit = {
+    val cancelWait: () -> PendingClose = {
       cancelled.set(true)
-      closeKeepAlive()
+      beginCloseKeepAlive()
     }
     activeWaiters += cancelWait
     // close() sets closeCalled before doClose() runs the registered hooks, so a close()
     // that slipped in after the check above but before this registration is seen here.
-    if (closeCalled.load()) cancelWait()
+    if (closeCalled.load()) {
+      val _ = cancelWait().await()
+    }
 
     try {
       // The waiting key is bound to a self-healing lease: if it expires while the
@@ -447,9 +452,7 @@ constructor(
     }
   }
 
-  override fun doClose() {
-    activeWaiters.forEach { cancelWait -> cancelWait() }
-  }
+  override fun doClose() = activeWaiters.closeTogether { cancelWait -> cancelWait() }
 
   companion object {
     private val logger = KotlinLogging.logger {}

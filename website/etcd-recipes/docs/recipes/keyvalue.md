@@ -64,8 +64,8 @@ library gives you:
 `start()` is `@Synchronized` and one-shot once it succeeds: a second call throws
 `EtcdRecipeRuntimeException`, as does calling it after `close()`. It returns once the key is
 published, and throws if that fails. A failed `start()` leaves nothing behind, so you can
-call it again once etcd is reachable. `close()` on an instance that never started is a
-no-op.
+call it again once etcd is reachable. `close()` ends a `start()` that is still waiting for
+etcd, and on an instance that never started it is a no-op.
 
 The full parameter list is
 `(client, keyPath, keyValue, leaseTtlSecs, autoStart, userExecutor, clientId, resilience)`.

@@ -147,7 +147,7 @@ open class EtcdConnector(
       list += throwable
     }
     // The listeners registered when it was reported get it, even one removed before delivery
-    val targets = backgroundExceptionListeners.toList()
+    val targets = backgroundExceptionListeners.snapshot()
     if (targets.isEmpty()) return
     notifyAsync {
       targets.forEach { listener ->
@@ -384,7 +384,7 @@ open class EtcdConnector(
       if (stuck) return
       val previous = connectionStateRef.exchange(newState)
       // The listeners registered when the state changed get it, even one removed before delivery
-      val targets = connectionStateListeners.toList()
+      val targets = connectionStateListeners.snapshot()
       if (previous != newState && targets.isNotEmpty()) {
         notifyAsync {
           targets.forEach { listener ->
@@ -439,6 +439,17 @@ open class EtcdConnector(
   }
 
   protected open fun doClose() {}
+
+  /**
+   * Closes all of these at the same time: every [begin] sends its requests before the first answer
+   * is awaited. Each wait is limited to the TTL of the lease it gives up, so with an etcd that
+   * doesn't answer they take about one TTL in all. One that fails is recorded, and doesn't keep the
+   * rest from being closed.
+   */
+  internal fun <T> Collection<T>.closeTogether(begin: (T) -> PendingClose) {
+    val pending = mapNotNull { item -> runCatching { begin(item) }.onFailure(::recordException).getOrNull() }
+    pending.forEach { close -> runCatching { close.await() }.onFailure(::recordException) }
+  }
 
   companion object {
     private val logger = KotlinLogging.logger {}

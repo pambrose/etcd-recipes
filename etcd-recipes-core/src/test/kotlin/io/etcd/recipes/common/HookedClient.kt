@@ -30,6 +30,7 @@ import io.etcd.jetcd.lease.LeaseGrantResponse
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.lease.LeaseRevokeResponse
 import io.etcd.jetcd.lock.LockResponse
+import io.etcd.jetcd.lock.UnlockResponse
 import io.etcd.jetcd.op.Cmp
 import io.etcd.jetcd.op.Op
 import io.etcd.jetcd.options.GetOption
@@ -97,8 +98,8 @@ class HookedClient(
   val hangKv = AtomicBoolean(false)
 
   /**
-   * While set, etcd is unreachable: no KV or lease call completes. Watches and lease renewals that
-   * were already set up go on, so a test can tell the calls' effects from those of a lost lease.
+   * While set, etcd is unreachable: no KV, lease, or lock call completes. Watches and lease renewals
+   * that were already set up go on, so a test can tell the calls' effects from those of a lost lease.
    */
   val isUnreachable = AtomicBoolean(false)
 
@@ -288,9 +289,13 @@ class HookedClient(
         name: ByteSequence,
         leaseId: Long,
       ): CompletableFuture<LockResponse> {
-        failLocks.load()?.let { return CompletableFuture.failedFuture(it) }
+        val fault = failLocks.load()?.let { CompletableFuture.failedFuture(it) } ?: unanswered<LockResponse>()
+        if (fault != null) return fault
         return delegate.lockClient.lock(name, leaseId).also { afterLock.exchange(null)?.invoke() }
       }
+
+      override fun unlock(lockKey: ByteSequence): CompletableFuture<UnlockResponse> =
+        unanswered() ?: delegate.lockClient.unlock(lockKey)
     }
 
   override fun getLockClient(): Lock = lock

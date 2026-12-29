@@ -34,6 +34,7 @@ import io.etcd.recipes.common.asPair
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.snapshot
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.watcher
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -64,6 +65,10 @@ class ServiceCache
 
   override val exceptionContext get() = "ServiceCache[$serviceName]"
 
+  /**
+   * Loads the service's instances and starts tracking them. One-shot, but one that failed can be
+   * tried again. A [close] while this waits for etcd ends it with an [EtcdRecipeRuntimeException].
+   */
   @Synchronized
   @Suppress("TooGenericExceptionCaught", "LongMethod")
   fun start(): ServiceCache {
@@ -168,7 +173,7 @@ class ServiceCache
       isPrefix(true)
       withSortField(GetOption.SortTarget.KEY)
     }
-    val resp = client.getResponse(trailingServicePath, getOption, resilience.rpc)
+    val resp = client.getResponse(trailingServicePath, getOption, closableRpc)
     val fresh = LinkedHashMap<String, ServiceInstance>()
     resp.kvs.forEach { kv ->
       val key = kv.key.asString
@@ -210,7 +215,7 @@ class ServiceCache
   val instances: List<ServiceInstance>
     get() {
       checkCloseNotCalled()
-      return serviceMap.values.toList()
+      return serviceMap.values.snapshot()
     }
 
   fun addListenerForChanges(listener: ServiceCacheListener) {

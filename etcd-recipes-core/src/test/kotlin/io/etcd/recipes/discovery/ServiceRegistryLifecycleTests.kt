@@ -77,7 +77,7 @@ class ServiceRegistryLifecycleTests : StringSpec() {
       }
     }
 
-    "close releases every registration even when one instance's cleanup delete fails" {
+    "close releases every registration even when one instance's revoke and cleanup delete fail" {
       connectToEtcd(urls) { etcd ->
         val path = "$base/close"
         etcd.deleteChildren(path)
@@ -88,6 +88,7 @@ class ServiceRegistryLifecycleTests : StringSpec() {
         instances.forEach { registry.registerService(it) }
         val leases = instances.map { etcd.leaseOf("$path/names/svc/${it.id}") }
 
+        client.failLeaseRevokes.store(instances.size) // the deletes are for this case
         client.beforeDelete.store { throw StatusRuntimeException(Status.UNAVAILABLE.withDescription("leader changed")) }
         shouldNotThrowAny { registry.close() }
 

@@ -19,15 +19,21 @@
 package io.etcd.recipes.lock
 
 import io.etcd.jetcd.Client
+import io.etcd.recipes.common.EtcdConnector
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.HookedClient
+import io.etcd.recipes.common.LeavingList
+import io.etcd.recipes.common.awaitOrFail
 import io.etcd.recipes.common.connectToEtcd
 import io.etcd.recipes.common.deleteChildren
 import io.etcd.recipes.common.finishesWithin
 import io.etcd.recipes.common.getChildrenKeys
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.inBackground
+import io.etcd.recipes.common.leasedUnder
 import io.etcd.recipes.common.pollUntil
+import io.etcd.recipes.common.replaceField
 import io.etcd.recipes.common.urls
 import io.grpc.Status
 import io.grpc.StatusRuntimeException
@@ -55,11 +61,20 @@ import kotlin.time.Duration.Companion.seconds
  * - `lock`/`acquire` declare `InterruptedException` for Java;
  * - a `tryLock`/`tryAcquire` deadline bounds its RPCs too;
  * - a release survives one failed revoke, even after a `tryAcquire` deadline has passed;
+ * - a release waits for an unreachable etcd no longer than the hold's lease could last;
  * - `close()` that lands just as `lock()` queues in etcd still aborts it;
+ * - `close()` releases every hold even if the last waiter gives up at that moment;
  * - a read-write lock never admits an acquisition whose own entry has already expired.
  */
 class LockLifecycleTests : StringSpec() {
   private val base = "/locks/${javaClass.simpleName}"
+
+  // What a lock recipe holds: the prefix of its entry in etcd, and how a thread takes it and gives it up
+  private class Hold(
+    val entries: String,
+    val acquire: () -> Unit,
+    val release: () -> Boolean,
+  )
 
   private fun denied() = StatusRuntimeException(Status.PERMISSION_DENIED.withDescription("denied"))
 
@@ -266,6 +281,52 @@ class LockLifecycleTests : StringSpec() {
       }
     }
 
+    "a release gives up once the hold's lease would have expired, and stops renewing it at once" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/release-in-outage"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        val mutex = DistributedMutex(client, "$path/mutex", leaseTtlSecs = 3)
+        val rwLock = DistributedReadWriteLock(client, "$path/rw", leaseTtlSecs = 3)
+        val semaphore = DistributedSemaphore(client, "$path/semaphore", 1, leaseTtlSecs = 3)
+        val held =
+          mapOf(
+            "mutex" to Hold("$path/mutex", { mutex.lock() }, { mutex.unlock() }),
+            "write lock" to Hold("$path/rw", { rwLock.writeLock.lock() }, { rwLock.writeLock.unlock() }),
+            "permit" to Hold("$path/semaphore/holders", { semaphore.acquire() }, { semaphore.release() }),
+          )
+        val outage = CountDownLatch(1)
+        val acquired = CountDownLatch(held.size)
+        val released =
+          held.mapValues { (_, hold) ->
+            inBackground {
+              hold.acquire()
+              acquired.countDown()
+              outage.await()
+              hold.release()
+            }
+          }
+        acquired.awaitOrFail(10.seconds, "the three holds")
+        client.isUnreachable.store(true)
+        outage.countDown()
+        // etcd drops each entry with its lease: at most 3 s, and its own delay, after the last renewal
+        held.forEach { (name, hold) ->
+          withClue("the $name's lease was still renewed after its release") {
+            pollUntil(5_500.milliseconds) { leasedUnder(etcd, hold.entries).isEmpty() } shouldBe true
+          }
+        }
+        released.forEach { (name, outcome) ->
+          withClue("the $name's release went on after its lease was gone") {
+            pollUntil(3.seconds) { outcome.isDone } shouldBe true
+          }
+          outcome.get().getOrNull() shouldBe true
+        }
+        client.isUnreachable.store(false)
+        listOf(mutex, rwLock, semaphore).forEach { it.close() }
+        etcd.deleteChildren(path)
+      }
+    }
+
     "close() that lands as lock() queues in etcd aborts it" {
       connectToEtcd(urls) { etcd ->
         val path = "$base/close-while-queueing"
@@ -296,6 +357,33 @@ class LockLifecycleTests : StringSpec() {
           }
           withClue("tryAcquire threw ${acquired!!.exceptionOrNull()}") { acquired.getOrNull() shouldBe false }
           client.hangKv.store(false)
+        }
+      }
+    }
+
+    "close() releases a hold even if the only waiter gives up as it starts" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/close-as-waiter-leaves"
+        etcd.deleteChildren(path)
+        val mutex = DistributedMutex(etcd, "$path/mutex")
+        val rwLock = DistributedReadWriteLock(etcd, "$path/rw")
+        val semaphore = DistributedSemaphore(etcd, "$path/semaphore", 1)
+        val failures =
+          mapOf<EtcdConnector, () -> Unit>(
+            mutex to { mutex.lock() },
+            rwLock to { rwLock.writeLock.lock() },
+            semaphore to { semaphore.acquire() },
+          ).mapNotNull { (recipe, acquire) ->
+            val attempts = LeavingList<Any>()
+            recipe.replaceField("attempts", attempts)
+            acquire()
+            val _ = inBackground(acquire)
+            pollUntil(10.seconds) { attempts.iterator().hasNext() } shouldBe true
+            runCatching { recipe.close() }.exceptionOrNull()?.let { "${recipe::class.simpleName}: $it" }
+          }
+        withClue("close() threw") { failures.shouldBeEmpty() }
+        withClue("a closed recipe still holds its lock") {
+          pollUntil(5.seconds) { etcd.leasedUnder(path).isEmpty() } shouldBe true
         }
       }
     }

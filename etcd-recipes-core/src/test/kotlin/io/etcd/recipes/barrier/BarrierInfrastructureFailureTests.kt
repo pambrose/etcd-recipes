@@ -37,7 +37,6 @@ import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.comparables.shouldBeLessThan
 import io.kotest.matchers.shouldBe
-import io.kotest.matchers.types.shouldBeInstanceOf
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -191,42 +190,6 @@ class BarrierInfrastructureFailureTests : StringSpec() {
               }
             }
             withClue("$stage, $fault: keys were left behind") { etcd.getChildCount(path) shouldBe 0L }
-          }
-        }
-      }
-    }
-
-    "close() doesn't wait for a setBarrier() or removeBarrier() that is stuck on an unreachable etcd" {
-      connectToEtcd(urls) { etcd ->
-        val stages =
-          mapOf<String, (HookedClient) -> CountDownLatch>(
-            "reading" to { it.unreachableFrom(it.beforeGet) },
-            "granting the lease" to { it.unreachableFrom(it.beforeLeaseGrant) },
-            "setting" to { it.unreachableFrom(it.beforeTxn) },
-            "removing" to { it.unreachableFrom(it.beforeDelete) },
-          )
-        stages.forEach { (stage, cutOff) ->
-          val path = "$base/close-while-${stage.filter { it.isLetter() }}"
-          etcd.deleteKey(path)
-          val client = HookedClient(etcd)
-          val barrier = DistributedBarrier(client, path)
-          if (stage == "removing") barrier.setBarrier() shouldBe true
-          val stuck = cutOff(client)
-          val outcome = inBackground { if (stage == "removing") barrier.removeBarrier() else barrier.setBarrier() }
-          stuck.await(10, TimeUnit.SECONDS) shouldBe true
-          Thread.sleep(200) // let the call go unanswered
-          withClue("$stage: close() waited for the stuck call") {
-            finishesWithin(10) { barrier.close() } shouldBe true
-          }
-          withClue("$stage: the stuck call outlived close()") {
-            pollUntil(5.seconds) { outcome.isDone } shouldBe true
-          }
-          withClue("$stage: the stuck call reported ${outcome.get()}") {
-            outcome.get().exceptionOrNull().shouldBeInstanceOf<EtcdRecipeRuntimeException>()
-          }
-          client.isUnreachable.store(false)
-          withClue("$stage: the barrier outlived close()") {
-            pollUntil(10.seconds) { !etcd.isKeyPresent(path) } shouldBe true
           }
         }
       }

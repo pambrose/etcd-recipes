@@ -24,22 +24,22 @@ import org.jetbrains.lincheck.datastructures.ModelCheckingOptions
 import org.jetbrains.lincheck.datastructures.Operation
 import org.jetbrains.lincheck.datastructures.Param
 
+// Never started: only an identity. Its own hash code, since Lincheck replaces the default one
+// while operations run, and the holds are published before that.
+@Suppress("EqualsWithHashCodeExist") // still equal only to itself
+private class Owner(
+  val index: Int,
+) : Thread() {
+  override fun hashCode() = index
+}
+
+private class TestHold(
+  owner: Thread,
+) : ThreadHold(owner)
+
 /** The operations on [ThreadHolds] that a lock's threads and its lease callbacks run at once, for Lincheck. */
 @Param(name = "owner", gen = IntGen::class, conf = "0:1")
 class ThreadHoldsOperations {
-  // Never started: only an identity. Its own hash code, since Lincheck replaces the default one
-  // while operations run, and [holds] is filled before that.
-  @Suppress("EqualsWithHashCodeExist") // still equal only to itself
-  private class Owner(
-    val index: Int,
-  ) : Thread() {
-    override fun hashCode() = index
-  }
-
-  private class TestHold(
-    owner: Thread,
-  ) : ThreadHold(owner)
-
   // Not static: Lincheck snapshots whatever static fields reach, and can't do that for a Thread
   private val owners = List(2) { Owner(it) }
   private val granted = owners.map { TestHold(it) }
@@ -71,22 +71,44 @@ class ThreadHoldsOperations {
   ) = holds[owners[owner]] != null
 }
 
+/** The only thread that holds a lock releasing it while `close()` takes every hold away, for Lincheck. */
+class LoneHoldOperations {
+  private val owner = Owner(0)
+  private val holds = ThreadHolds<TestHold>().also { it.publish(TestHold(owner)) }
+
+  @Operation
+  fun reenter() = holds.reenter(owner)
+
+  @Operation
+  fun release() = holds.release(owner)::class.simpleName
+
+  @Operation
+  fun loseAll() = holds.loseAll().size
+}
+
 /**
  * A lock's holds are released by their threads while its lease callbacks and `close()` take them
  * away. Lincheck checks that these behave as if they ran one at a time, so a release never finds a
  * hold neither live nor lost.
  */
 class ThreadHoldsLincheckTests : StringSpec() {
+  // Short scenarios: a race here needs only two or three operations
+  private fun modelChecking() =
+    ModelCheckingOptions()
+      .iterations(30)
+      .invocationsPerIteration(200)
+      .actorsBefore(1)
+      .actorsPerThread(2)
+      .actorsAfter(2)
+
   init {
     "concurrent releases, re-entries, and losses of holds are linearizable" {
-      // Short scenarios: a race here needs only two or three operations
-      ModelCheckingOptions()
-        .iterations(30)
-        .invocationsPerIteration(200)
-        .actorsBefore(1)
-        .actorsPerThread(2)
-        .actorsAfter(2)
-        .check(ThreadHoldsOperations::class)
+      modelChecking().check(ThreadHoldsOperations::class)
+    }
+
+    // Otherwise close() could throw, and leave the holds it hadn't reached yet
+    "the last hold's release while close() takes the holds away is linearizable" {
+      modelChecking().check(LoneHoldOperations::class)
     }
   }
 }

@@ -193,6 +193,10 @@ Holds are per-thread and reentrant, tracked by `holdCount`:
     leaves the lock held until `close()` or lease expiry. This matches Curator's
     behaviour. Always release in a `finally` (or use `withLock`).
 
+`unlock()` stops renewing the lease before it asks etcd to release the lock. So when etcd doesn't
+answer, `unlock()` gives up after `leaseTtlSecs`, and the lock is freed the way a dead holder's is:
+its lease expires.
+
 ## `DistributedReadWriteLock`
 
 Many concurrent readers, or exactly one writer. Fair: waiters are served FIFO by

@@ -24,6 +24,8 @@ import io.etcd.jetcd.common.exception.ErrorCode
 import io.etcd.jetcd.common.exception.EtcdExceptionFactory
 import io.etcd.jetcd.lease.LeaseKeepAliveResponse
 import io.etcd.jetcd.support.CloseableClient
+import io.grpc.Status
+import io.grpc.StatusRuntimeException
 import io.grpc.stub.StreamObserver
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldContainExactly
@@ -33,6 +35,8 @@ import io.mockk.CapturingSlot
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import io.mockk.verify
+import java.util.concurrent.CompletableFuture
 
 class LeaseExtensionsTests : StringSpec() {
     // A Client whose leaseClient.keepAlive captures the StreamObserver jetcd would
@@ -50,6 +54,15 @@ class LeaseExtensionsTests : StringSpec() {
     }
 
     init {
+        // It runs on cleanup paths, which shouldn't sit through retries: the lease's TTL is the fallback
+        "leaseRevoke swallows a failure without a retry" {
+            val lease = mockk<Lease> {
+                every { revoke(5L) } returns CompletableFuture.failedFuture(StatusRuntimeException(Status.UNAVAILABLE))
+            }
+            mockk<Client> { every { leaseClient } returns lease }.leaseRevoke(grantedLease(5L))
+            verify(exactly = 1) { lease.revoke(5L) }
+        }
+
         // Only a lost lease (NOT_FOUND) means renewal stopped; a transient stream error
         // is restarted by jetcd itself (see KeepAliveReportingTests).
         "keepAlive surfaces a lost-lease stream error through onKeepAliveError" {

@@ -42,6 +42,7 @@ import io.etcd.recipes.common.asPair
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.getOption
 import io.etcd.recipes.common.getResponse
+import io.etcd.recipes.common.snapshot
 import io.etcd.recipes.common.watchOption
 import io.etcd.recipes.common.watcher
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -463,7 +464,7 @@ class PathChildrenCache
    */
   fun getCurrentData(childName: String): ByteSequence? = cacheMap[childName]
 
-  val currentDataAsMap: Map<String, ByteSequence> get() = cacheMap.toMap()
+  val currentDataAsMap: Map<String, ByteSequence> get() = cacheMap.snapshot()
 
   fun clear() = synchronized(applyLock) { cacheMap.clear() }
 

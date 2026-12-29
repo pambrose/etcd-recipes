@@ -43,6 +43,7 @@ import kotlin.time.Duration.Companion.seconds
  *   (which can be jetcd's event loop), and in the order the state changed;
  * - a LOST from an abandoned stream (`Failed`) sticks until the recipe restarts, so a
  *   later event from a healthy stream can't mask it; a lock loss (`Expired`) doesn't;
+ * - a listener can be removed while an event is reported, even the only one;
  * - the exception list keeps the most recent 100, counting the rest as dropped;
  * - a slow `backgroundExceptionsAsFlow` collector never blocks recording.
  */
@@ -135,6 +136,35 @@ class ConnectorNotificationTests : StringSpec() {
         reporters.forEach { it.join() }
         withClue("the last notification disagrees with the final state") {
           pollUntil(5.seconds) { lastSeen.load() == probe.connectionState } shouldBe true
+        }
+      }
+    }
+
+    "an exception can be reported while the only listener is removed" {
+      Probe().use { probe ->
+        val listener = BackgroundExceptionListener { _, _ -> }
+        val failure = RuntimeException("boom")
+        whileRepeating({
+          probe.addBackgroundExceptionListener(listener)
+          probe.removeBackgroundExceptionListener(listener)
+        }) {
+          repeat(20_000) { probe.record(failure) }
+        }
+      }
+    }
+
+    "a state change can be reported while the only listener is removed" {
+      Probe().use { probe ->
+        val listener = ConnectionStateListener { _, _ -> }
+        val blip = RuntimeException("blip")
+        whileRepeating({
+          probe.addConnectionStateListener(listener)
+          probe.removeConnectionStateListener(listener)
+        }) {
+          repeat(10_000) {
+            probe.recovery(WatchRecoveryEvent.Suspended("/k", blip))
+            probe.recovery(WatchRecoveryEvent.Resubscribed("/k", 1L))
+          }
         }
       }
     }
