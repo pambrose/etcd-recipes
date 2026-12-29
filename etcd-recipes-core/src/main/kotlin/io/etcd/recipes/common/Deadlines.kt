@@ -62,10 +62,6 @@ internal fun RpcResilience.until(scope: RpcScope): RpcResilience = withBudget(sc
  */
 internal fun RpcResilience.forCleanup(ttl: Duration): RpcResilience = within(deadlineIn(ttl)).withBudget(scope = null)
 
-/** This config with its RPC budget bounded by [deadline]; see [RpcResilience.within]. */
-internal fun ResilienceConfig.within(deadline: ComparableTimeMark?): ResilienceConfig =
-  if (deadline == null) this else copy(rpc = rpc.within(deadline))
-
 // The least time each RPC gets in a call whose timeout is very short, or whose deadline passes
 // while it still has an RPC to make: enough for a healthy etcd to answer
 internal val MIN_RPC = 500.milliseconds

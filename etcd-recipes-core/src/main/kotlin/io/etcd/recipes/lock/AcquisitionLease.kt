@@ -51,8 +51,9 @@ import kotlin.time.Duration.Companion.seconds
  * already-lost path, where the lease is gone and callbacks run on jetcd's
  * threads (no blocking revoke RPC there).
  *
- * [grantRpc] is the budget for the grant alone: an acquisition's deadline bounds that, but not
- * the release of a hold it won, which gets the retries of [rpc] however long ago that deadline was.
+ * [grantRpc] is the budget for the grant alone, which an acquisition's deadline bounds and the
+ * recipe's `close()` ends. The revoke, which cleans up after either and releases a hold that was
+ * won, gets the retries of [rpc].
  */
 internal class AcquisitionLease(
   private val client: Client,

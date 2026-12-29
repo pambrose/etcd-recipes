@@ -38,6 +38,7 @@ import io.etcd.recipes.common.pauseWithin
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.transaction
+import io.etcd.recipes.common.until
 import io.etcd.recipes.common.untilDeadline
 import io.etcd.recipes.common.within
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -231,8 +232,9 @@ constructor(
   /** [availablePermits] under [rpc], such as the single short attempt of [RpcResilience.PROBE] for a gauge. */
   fun availablePermits(rpc: RpcResilience): Int {
     checkCloseNotCalled()
-    checkPermits(canonicalPermits(rpc))
-    val entries = client.getChildCount(holdersPath, rpc).toInt()
+    val untilClosed = rpc.until(closableRpcs)
+    checkPermits(canonicalPermits(untilClosed))
+    val entries = client.getChildCount(holdersPath, untilClosed).toInt()
     return (permits - entries).coerceAtLeast(0)
   }
 
@@ -279,14 +281,14 @@ constructor(
   )
   private fun acquireInternal(deadline: ComparableTimeMark?): Boolean {
     checkCloseNotCalled()
-    checkPermits(untilDeadline(deadline) { canonicalPermits(resilience.rpc.within(deadline)) } ?: return false)
+    // A deadline bounds every RPC, not just the wait, and close() ends them
+    val bounded = resilience.copy(rpc = closableRpc.within(deadline))
+    checkPermits(untilDeadline(deadline) { canonicalPermits(bounded.rpc) } ?: return false)
     val me = Thread.currentThread()
 
     outer@ while (true) {
       checkCloseNotCalled()
       if (deadline.hasPassed()) return false
-      // A deadline bounds every RPC of the attempt, not just the wait
-      val bounded = resilience.within(deadline)
 
       val entryKey = "$holdersPath/$clientId:${randomId(TOKEN_LENGTH)}"
       val attempt = Attempt(me, entryKey)

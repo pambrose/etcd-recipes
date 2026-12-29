@@ -32,10 +32,11 @@ callers now need Kotlin 2.4 or newer.
   gives that event to the listeners that haven't had it yet.
 - `close()` ends some calls that are waiting for etcd on another thread, rather than wait for
   them: `DistributedBarrier.setBarrier()` and `removeBarrier()`, registering or updating a
-  service, `ServiceDiscovery`'s queries, and the `start()` of a cache, `ServiceProvider`,
-  `TransientKeyValue`, or `LeaderObserver`. That call throws `EtcdRecipeRuntimeException`
-  (`registerService()`, its usual `EtcdRecipeException`). An ended `removeBarrier()` or
-  `updateService()` may still have taken effect, like one that timed out.
+  service, `ServiceDiscovery`'s queries, a lock's `isLocked`, a semaphore's `availablePermits()`,
+  and the `start()` of a cache, `ServiceProvider`, `TransientKeyValue`, or `LeaderObserver`. That
+  call throws `EtcdRecipeRuntimeException` (`registerService()`, its usual `EtcdRecipeException`).
+  An ended `removeBarrier()` or `updateService()` may still have taken effect, like one that timed
+  out.
 - `PathChildrenCache.start(NORMAL)` makes one small read, so it now throws when etcd can't be
   reached. The cache can then be started again.
 - A `TypedPathChildrenCache` listener now receives a `CHILD_REMOVED` event with null `data`
@@ -63,6 +64,9 @@ Locks and semaphore:
 - `tryAcquire(timeout)` bounds the read that checks the permit count too. Releasing a hold won
   close to a `tryLock` or `tryAcquire` deadline gets the full RPC budget rather than what was
   left of the deadline, which could leave the lock held until its lease ran out.
+- While etcd is unreachable, a thread that is acquiring a mutex, read-write lock, or semaphore gives
+  up within the lock's lease TTL once another thread closes it. It could stay stuck for about two and
+  a half minutes after `close()` had returned.
 - Closing a mutex, read-write lock, or semaphore could throw if its only waiter or holder finished
   at that moment. Whatever it still held then stayed locked, its lease renewed for as long as the
   client was open.

@@ -20,9 +20,9 @@ now recover or report the failure.
 
 **Outages don't hold you up.** While etcd is unreachable, closing a recipe no longer waits out
 the retries of its call in progress. Closing it, or releasing a lock, then takes no longer than
-about one lease TTL, however many leases it holds. A counted barrier's timeout covers
-the whole wait. A candidate that isn't allowed to write the leader key now reports `LOST` instead
-of looking healthy.
+about one lease TTL, however many leases it holds, and a thread still trying to acquire a lock that
+was closed gives up within that time too. A counted barrier's timeout covers the whole wait. A
+candidate that isn't allowed to write the leader key now reports `LOST` instead of looking healthy.
 
 **Locks keep better books.** A lost hold is remembered until its own `unlock()`, however many
 holds the thread takes in between, and a semaphore release never gives up someone else's live
