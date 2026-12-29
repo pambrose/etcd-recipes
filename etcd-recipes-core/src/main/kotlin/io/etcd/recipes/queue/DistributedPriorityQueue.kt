@@ -26,6 +26,7 @@ import io.etcd.jetcd.op.CmpTarget
 import io.etcd.jetcd.options.GetOption.SortTarget
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.ResilienceConfig
+import io.etcd.recipes.common.RpcResilience
 import io.etcd.recipes.common.asByteSequence
 import io.etcd.recipes.common.asString
 import io.etcd.recipes.common.doesNotExist
@@ -114,7 +115,7 @@ class DistributedPriorityQueue
     checkCloseNotCalled()
     val start = TimeSource.Monotonic.markNow()
     val prefix = "%s/%05d".format(Locale.ROOT, queuePath, priority.toInt())
-    newSequentialKV(prefix, value)
+    newSequentialKV(prefix, value, closableRpc)
     resilience.metrics.recordQueue("enqueue", queuePath, start.elapsedNow())
   }
 
@@ -128,15 +129,18 @@ class DistributedPriorityQueue
 
   // A priority's keys are numbered, and restart once it empties, so an enqueue can reuse the key
   // of an item that a cancelled receive is about to put back. That item then goes to the end of
-  // its priority.
+  // its priority. Not under closableRpc: close() must neither prevent nor end this, or the item is
+  // lost.
   override fun reinsert(
     takenKey: String,
     value: ByteSequence,
-  ) = newSequentialKV(takenKey.substringBeforeLast('/'), value)
+  ) = newSequentialKV(takenKey.substringBeforeLast('/'), value, resilience.rpc)
 
+  // [readRpc] is for finding the key only: the write that adds the item is never cut short.
   private fun newSequentialKV(
     prefix: String,
     value: ByteSequence,
+    readRpc: RpcResilience,
   ) {
     synchronized(enqueueLock) {
       val elapsed = lastWriteTime.elapsedNow()
@@ -152,7 +156,7 @@ class DistributedPriorityQueue
       // dequeue()'s retry-on-CAS-conflict loop. enqueueLock only serializes this
       // instance's writers; cross-instance correctness comes from this retry.
       repeat(MAX_ENQUEUE_ATTEMPTS) { attempt ->
-        val resp = client.getLastChild(prefix, SortTarget.KEY, resilience.rpc)
+        val resp = client.getLastChild(prefix, SortTarget.KEY, readRpc)
         val kvs = resp.kvs
 
         var newSeqNum = 0

@@ -88,7 +88,7 @@ constructor(
   /** The current value, or [default] when the counter key is absent. */
   fun get(): Long {
     ensureStarted()
-    return client.getValue(counterPath, default, resilience.rpc)
+    return client.getValue(counterPath, default, closableRpc)
   }
 
   fun increment(): Long = modifyCounterValue(1L)
@@ -143,10 +143,12 @@ constructor(
 
   // The If(doesNotExist) predicate is itself the atomic "is it absent?" check, so the
   // prior getResponse(counterPath).kvs.isEmpty() GET was a redundant extra round-trip.
-  // Returns true if this call created the counter, false if it already existed.
+  // Returns true if this call created the counter, false if it already existed. close() may end
+  // it, unlike an update: a create that commits later changes nothing, since an absent counter
+  // already reads as default.
   private fun createCounterIfNotPresent(): Boolean =
     client
-      .transaction(resilience.rpc) {
+      .transaction(closableRpc) {
         If(counterPath.doesNotExist)
         Then(counterPath setTo default)
       }.isSucceeded
@@ -154,7 +156,7 @@ constructor(
   // Self-initializing: an absent key (never created, or deleted by another process)
   // starts from default, and its create is the compare-and-set.
   private fun applyCounterTransaction(amount: Long): Pair<TxnResponse, Long> {
-    val kv: KeyValue? = client.getResponse(counterPath, rpc = resilience.rpc).kvs.firstOrNull()
+    val kv: KeyValue? = client.getResponse(counterPath, rpc = closableRpc).kvs.firstOrNull()
     val newValue = (kv?.value?.asLong ?: default) + amount
     val txn =
       client.transaction(resilience.rpc) {

@@ -95,7 +95,7 @@ class ServiceProvider
     fun getAllInstances(): List<ServiceInstance> =
       when {
         !startCalled.load() -> {
-          client.getChildren(instancesPath, rpc = resilience.rpc).mapNotNull { (key, value) ->
+          client.getChildren(instancesPath, rpc = untilClosed(resilience.rpc)).mapNotNull { (key, value) ->
             decodeInstanceOrNull(key, value.asString) { recordException(it) }
           }
         }

@@ -61,7 +61,6 @@ import io.etcd.recipes.common.orElse
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.recheckUntilAnswered
 import io.etcd.recipes.common.recipeKeepAlive
-import io.etcd.recipes.common.rpcWithin
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.timeLeft
 import io.etcd.recipes.common.watchOption
@@ -121,14 +120,10 @@ constructor(
 
   override val exceptionContext get() = "DistributedBarrierWithCount[$barrierPath]"
 
-  // Raw reads, deliberately without checkCloseNotCalled(). These run on the waiter and
-  // watch-dispatcher threads, where a concurrent close() must cancel the wait rather than
-  // blow it up: the waiter is between its establish CAS and the park for several RPCs, and
-  // a throw there escapes waitOnBarrier instead of unparking it with a cancellation (on the
-  // dispatcher thread it would kill the callback outright). close() does not close the
-  // client, so these stay valid afterward. The public getter below keeps the check.
-  // currentRound() is the round in progress (/ready's createRevision), or null when there is none.
-  private fun currentRound(rpc: RpcResilience = resilience.rpc): Long? =
+  // The round in progress (/ready's createRevision), or null when there is none. Deliberately
+  // without checkCloseNotCalled(), whose error would escape waitOnBarrier: when close() ends this
+  // read instead, the wait returns false. The public getter below keeps the check.
+  private fun currentRound(rpc: RpcResilience): Long? =
     client.getResponse(readyPath, rpc = rpc).kvs.firstOrNull()?.createRevision
 
   private fun roundPath(round: Long) = waitingPath.appendToPath(round.toString())
@@ -137,8 +132,8 @@ constructor(
   val waiterCount: Long
     get() {
       checkCloseNotCalled()
-      val round = currentRound() ?: return 0L
-      return client.getChildCount(roundPath(round), resilience.rpc)
+      val round = currentRound(closableRpc) ?: return 0L
+      return client.getChildCount(roundPath(round), closableRpc)
     }
 
   // Joins the round in progress, or starts one, and returns it. Retried on a transient failure,
@@ -235,7 +230,7 @@ constructor(
     val uniqueToken = "$clientId:${randomId(TOKEN_LENGTH)}"
 
     // Every RPC of this wait gets what is left of its time, and ends with close()
-    fun <T> bounded(call: (RpcResilience) -> T): T = rpcWithin(closableRpc, deadline, call)
+    fun <T> bounded(call: (RpcResilience) -> T): T = rpcWithin(deadline, call)
 
     // Waiters register, and are counted, under their round: keys an earlier round hasn't
     // cleaned up yet can't trip this one

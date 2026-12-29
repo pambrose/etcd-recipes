@@ -75,24 +75,6 @@ internal class DeadlinePassedException(
 internal fun Throwable.isWaitOver(): Boolean = this is DeadlinePassedException || isRpcEnded()
 
 /**
- * [call], an RPC on behalf of something bounded by [deadline], which gets what is left of its time
- * (at least [MIN_RPC]) instead of the whole budget of [rpc]. Throws [DeadlinePassedException] when
- * it goes unanswered past the deadline: time ran out, which isn't a failure. For reads, and for
- * writes that are undone or harmless if they commit after that; see [RpcResilience.within].
- */
-internal inline fun <T> rpcWithin(
-  rpc: RpcResilience,
-  deadline: ComparableTimeMark?,
-  call: (RpcResilience) -> T,
-): T =
-  try {
-    call(rpc.within(deadline, MIN_RPC))
-  } catch (e: EtcdRecipeRuntimeException) {
-    if (deadline.hasPassed() && e.isRetriableRpcFailure()) throw DeadlinePassedException(e)
-    throw e
-  }
-
-/**
  * What [call] returns, or null when it fails after [deadline] has passed. For RPCs bounded by that
  * deadline (see [RpcResilience.within]): the failure then means that time ran out.
  */

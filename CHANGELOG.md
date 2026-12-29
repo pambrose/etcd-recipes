@@ -33,10 +33,11 @@ callers now need Kotlin 2.4 or newer.
 - `close()` ends some calls that are waiting for etcd on another thread, rather than wait for
   them: `DistributedBarrier.setBarrier()` and `removeBarrier()`, registering or updating a
   service, `ServiceDiscovery`'s queries, a lock's `isLocked`, a semaphore's `availablePermits()`,
-  and the `start()` of a cache, `ServiceProvider`, `TransientKeyValue`, or `LeaderObserver`. That
-  call throws `EtcdRecipeRuntimeException` (`registerService()`, its usual `EtcdRecipeException`).
-  An ended `removeBarrier()` or `updateService()` may still have taken effect, like one that timed
-  out.
+  a counted barrier's `waiterCount`, every read that a queue or a `DistributedAtomicLong` makes,
+  `PathChildrenCache.rebuild()`, and the `start()` of a cache, `ServiceProvider`,
+  `TransientKeyValue`, or `LeaderObserver`. That call throws `EtcdRecipeRuntimeException`
+  (`registerService()`, its usual `EtcdRecipeException`). An ended `removeBarrier()` or
+  `updateService()` may still have taken effect, like one that timed out.
 - `PathChildrenCache.start(NORMAL)` makes one small read, so it now throws when etcd can't be
   reached. The cache can then be started again.
 - A `TypedPathChildrenCache` listener now receives a `CHILD_REMOVED` event with null `data`
@@ -88,7 +89,9 @@ Queues:
 - Queue keys are formatted the same way whatever the JVM's default locale. Under one with its
   own digits, such as Arabic, items sorted out of order.
 - `poll(timeout)` and `receive(timeout)` bound their reads by the timeout, so they return close
-  to it when etcd stops answering, not after the whole RPC retry budget.
+  to it when etcd stops answering, not after the whole RPC retry budget. The writes with which a
+  `receive(timeout)` tidies its queue are bounded too: moving a delayed item into it, reclaiming an
+  orphan, and dead-lettering.
 
 Waiting and recovery:
 
@@ -110,8 +113,15 @@ Waiting and recovery:
   another thread, which took about two and a half minutes with the default retries. It ends the
   calls listed under "Behavior changes to know about". A thread in
   `DistributedBarrier.waitOnBarrier` is released, and the wait returns false, even while it is
-  waiting for etcd to answer. A `DistributedPriorityQueue.enqueue` goes on without holding up
-  `close()`.
+  waiting for etcd to answer. A `DistributedPriorityQueue.enqueue` that has sent its item goes on
+  without holding up `close()`.
+- While etcd is unreachable, a thread that is reading a queue, a counter, or a counted barrier's
+  `waiterCount`, or tidying a work queue, gives up as soon as another thread closes it. It could
+  stay stuck for about two and a half minutes after `close()` had returned. A write whose outcome
+  matters (a take, a claim, an enqueue, an `ack()`, a counter update) isn't ended once it is sent,
+  or an item could be lost: it takes at most one attempt, 30 seconds by default.
+- Closing a `DistributedWorkQueue` during an outage no longer adds the reclaim sweep that it stops
+  to `exceptions`.
 - A `PathChildrenCache` listener still handling `INITIALIZED` holds up `close()` for at most five
   seconds, and no listener is called after that.
 - Closing a recipe ends the re-creation of its key after a lost lease, and a cache's re-read after
@@ -226,6 +236,8 @@ Leader election:
 - CI's full test run on master leaves out the Lincheck model checks (`-PskipLincheck`).
   They're CPU-heavy, and on a 2-core runner they pushed the suite past its 40-minute
   timeout. They still run locally with `make tests` and `make tests-tc`.
+- That test run may take 55 minutes (from 40), and its job 60 (from 45): on a slow runner, a run
+  whose tests all passed came within about three minutes of the limit.
 - A zizmor workflow audits the GitHub Actions workflows on every pull request and master
   push; `make zizmor` runs the same zizmor release locally.
 - Every action in the workflows is pinned to a commit SHA, with its release in a trailing

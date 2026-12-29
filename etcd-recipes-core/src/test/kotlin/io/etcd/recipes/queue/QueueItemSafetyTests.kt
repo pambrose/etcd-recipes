@@ -19,6 +19,7 @@
 package io.etcd.recipes.queue
 
 import io.etcd.jetcd.ByteSequence
+import io.etcd.jetcd.Client
 import io.etcd.recipes.common.EtcdRecipeRuntimeException
 import io.etcd.recipes.common.HookedClient
 import io.etcd.recipes.common.IntCodec
@@ -133,6 +134,31 @@ class QueueItemSafetyTests : StringSpec() {
       }
     }
 
+    "an item can be put back after its queue was closed" {
+      connectToEtcd(urls) { client ->
+        val path = "$base/closed"
+        client.deleteChildren(path)
+        val priority = DistributedPriorityQueue(client, "$path/priority", minimumWaitTime = 0.milliseconds)
+        priority.enqueue("cancelled", 1)
+        val taken = priority.takeEntry(null).shouldNotBeNull()
+        priority.enqueue("new", 1) // reuses the taken key, so putting the item back takes a new one
+        priority.close()
+        priority.restoreTaken(taken)
+        priority.exceptions.shouldBeEmpty()
+        DistributedPriorityQueue(client, "$path/priority", minimumWaitTime = 0.milliseconds).use { queue ->
+          queue.drain() shouldBe ["new", "cancelled"]
+        }
+
+        val fifo = DistributedQueue(client, "$path/fifo")
+        fifo.enqueue("cancelled")
+        val takenFirst = fifo.takeEntry(null).shouldNotBeNull()
+        fifo.close()
+        fifo.restoreTaken(takenFirst)
+        DistributedQueue(client, "$path/fifo").use { queue -> queue.drain() shouldBe ["cancelled"] }
+        client.deleteChildren(path)
+      }
+    }
+
     "an enqueue never overwrites an item put back under the key it chose" {
       connectToEtcd(urls) { etcd ->
         val path = "$base/overwrite"
@@ -222,6 +248,36 @@ class QueueItemSafetyTests : StringSpec() {
           }
           withClue("receive threw ${received!!.exceptionOrNull()}") { received.isSuccess shouldBe true }
           received.getOrNull() shouldBe null
+        }
+      }
+    }
+
+    "a bounded receive returns by its deadline when etcd doesn't answer its housekeeping" {
+      val leftovers =
+        mapOf<String, (Client, String) -> Unit>(
+          "moving a delayed item to the queue" to { etcd, path -> etcd.putValue("$path/delayed/0-job", "job") },
+          "reclaiming an orphan" to { etcd, path -> etcd.putValue("$path/claimed/job", "job") },
+          "dead-lettering an item" to { etcd, path ->
+            etcd.putValue("$path/items/job", "job")
+            etcd.putValue("$path/attempts/job", WorkQueueConfig().maxDeliveries)
+          },
+        )
+      connectToEtcd(urls) { etcd ->
+        for ((name, leave) in leftovers) {
+          val path = "$base/housekeeping"
+          etcd.deleteChildren(path)
+          leave(etcd, path)
+          val client = HookedClient(etcd)
+          client.beforeTxn.store { client.hangKv.store(true) }
+          DistributedWorkQueue(client, path).use { queue ->
+            var received: Result<DistributedWorkQueue.WorkItem?>? = null
+            withClue("receive(300 ms) outlived its deadline while $name") {
+              finishesWithin(8) { received = runCatching { queue.receive(300.milliseconds) } } shouldBe true
+            }
+            withClue("receive threw ${received!!.exceptionOrNull()}") { received.isSuccess shouldBe true }
+            received.getOrNull() shouldBe null
+          }
+          etcd.deleteChildren(path)
         }
       }
     }

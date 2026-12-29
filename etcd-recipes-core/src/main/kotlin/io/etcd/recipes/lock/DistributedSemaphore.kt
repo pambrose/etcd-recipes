@@ -232,9 +232,9 @@ constructor(
   /** [availablePermits] under [rpc], such as the single short attempt of [RpcResilience.PROBE] for a gauge. */
   fun availablePermits(rpc: RpcResilience): Int {
     checkCloseNotCalled()
-    val untilClosed = rpc.until(closableRpcs)
-    checkPermits(canonicalPermits(untilClosed))
-    val entries = client.getChildCount(holdersPath, untilClosed).toInt()
+    val closable = rpc.until(closableRpcs)
+    checkPermits(canonicalPermits(closable))
+    val entries = client.getChildCount(holdersPath, closable).toInt()
     return (permits - entries).coerceAtLeast(0)
   }
 

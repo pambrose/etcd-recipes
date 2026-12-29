@@ -53,7 +53,6 @@ import io.etcd.recipes.common.hasPassed
 import io.etcd.recipes.common.isLeaseNotFound
 import io.etcd.recipes.common.isRefusal
 import io.etcd.recipes.common.putOption
-import io.etcd.recipes.common.rpcWithin
 import io.etcd.recipes.common.selfHealingKeepAlive
 import io.etcd.recipes.common.setTo
 import io.etcd.recipes.common.timeLeft
@@ -169,7 +168,7 @@ class DistributedWorkQueue
           config.visibilityTimeoutSecs.seconds,
           resilience.lease,
           leaseListener = { event -> onLeaseEvent(event) },
-          rpc = resilience.rpc,
+          rpc = closableRpc,
         ) { true }
       }
     }
@@ -287,17 +286,17 @@ class DistributedWorkQueue
   /** The current dead letters (items that exhausted [WorkQueueConfig.maxDeliveries]). */
   fun deadLetters(): List<DeadLetter> {
     checkCloseNotCalled()
-    return client.getKeyValuePairs("$dlqPath/", getOption { isPrefix(true) }, resilience.rpc)
+    return client.getKeyValuePairs("$dlqPath/", getOption { isPrefix(true) }, closableRpc)
       .map { (key, value) ->
         val id = key.substringAfterLast('/')
-        DeadLetter(id, value, client.getValue("$attemptsPath/$id", 0, resilience.rpc))
+        DeadLetter(id, value, client.getValue("$attemptsPath/$id", 0, closableRpc))
       }
   }
 
   /** Returns a dead letter to the queue with a fresh attempt count. */
   fun requeueDeadLetter(id: String): Boolean {
     checkCloseNotCalled()
-    val kv = client.getResponse("$dlqPath/$id", rpc = resilience.rpc).kvs.firstOrNull() ?: return false
+    val kv = client.getResponse("$dlqPath/$id", rpc = closableRpc).kvs.firstOrNull() ?: return false
     return client.transaction(resilience.rpc) {
       If(equalTo(kv.key, CmpTarget.modRevision(kv.modRevision)))
       Then(
@@ -311,7 +310,7 @@ class DistributedWorkQueue
   /** Discards a dead letter permanently. */
   fun purgeDeadLetter(id: String): Boolean {
     checkCloseNotCalled()
-    val kv = client.getResponse("$dlqPath/$id", rpc = resilience.rpc).kvs.firstOrNull() ?: return false
+    val kv = client.getResponse("$dlqPath/$id", rpc = closableRpc).kvs.firstOrNull() ?: return false
     return client.transaction(resilience.rpc) {
       If(equalTo(kv.key, CmpTarget.modRevision(kv.modRevision)))
       Then(deleteOp(kv.key), deleteOp("$attemptsPath/$id".asByteSequence))
@@ -398,8 +397,9 @@ class DistributedWorkQueue
       null
     }
 
-  // [deadline] bounds the reads only. A transaction is never cut short: a claim, say, could
-  // still commit after its caller had given up, and hold its item.
+  // [deadline] and close() end the reads, and the writes that only tidy up: each of those is one
+  // guarded move, harmless if it commits later. The claim is never cut short, since it could still
+  // commit after its caller had given up, and hold its item.
   @Suppress("ReturnCount")
   private fun receiveBefore(deadline: ComparableTimeMark?): WorkItem? {
     val start = TimeSource.Monotonic.markNow()
@@ -415,12 +415,6 @@ class DistributedWorkQueue
       awaitItem(deadline, attempt.emptyAtRevision, if (swept) null else untilSweepDue())
     }
   }
-
-  // [read] with the time left before [deadline], or all of the RPC budget when there is none
-  private inline fun <T> reading(
-    deadline: ComparableTimeMark?,
-    read: (RpcResilience) -> T,
-  ): T = rpcWithin(resilience.rpc, deadline, read)
 
   private fun recordReceive(start: ComparableTimeMark) =
     resilience.metrics.recordQueue("receive", queuePath, start.elapsedNow())
@@ -453,12 +447,12 @@ class DistributedWorkQueue
   @Suppress("ReturnCount", "TooGenericExceptionCaught", "LoopWithTooManyJumpStatements")
   private fun claimHead(deadline: ComparableTimeMark?): ClaimAttempt {
     while (true) {
-      val response = reading(deadline) { client.getFirstChild(itemsPath, SortTarget.KEY, it) }
+      val response = rpcWithin(deadline) { client.getFirstChild(itemsPath, SortTarget.KEY, it) }
       val head = response.kvs.firstOrNull() ?: return ClaimAttempt(null, response.header.revision)
       val id = head.key.asString.substringAfterLast('/')
-      val delivered = reading(deadline) { client.getValue("$attemptsPath/$id", 0, it) }
+      val delivered = rpcWithin(deadline) { client.getValue("$attemptsPath/$id", 0, it) }
       if (delivered >= config.maxDeliveries) {
-        deadLetterExhausted(head, id, delivered)
+        deadLetterExhausted(head, id, delivered, deadline)
         continue
       }
       val attempt = delivered + 1
@@ -516,7 +510,7 @@ class DistributedWorkQueue
     try {
       val marker =
         try {
-          client.getResponse("$claimsPath/${claim.id}", rpc = resilience.rpc).kvs.firstOrNull()
+          client.getResponse("$claimsPath/${claim.id}", rpc = closableRpc).kvs.firstOrNull()
         } catch (e: Exception) {
           logger.debug(e) { "Couldn't re-read the claim on ${claim.id} after an ambiguous commit" }
           null
@@ -546,10 +540,10 @@ class DistributedWorkQueue
   private fun releaseUnresolvedClaims() {
     unresolvedClaims.forEach { (claimMarker, claim) ->
       val claimKey = "$claimsPath/${claim.id}"
-      val item = client.getResponse("$itemsPath/${claim.id}", rpc = resilience.rpc).kvs.firstOrNull()
-      val marker = client.getResponse(claimKey, rpc = resilience.rpc).kvs.firstOrNull()
+      val item = client.getResponse("$itemsPath/${claim.id}", rpc = closableRpc).kvs.firstOrNull()
+      val marker = client.getResponse(claimKey, rpc = closableRpc).kvs.firstOrNull()
       if (marker != null && marker.value.asString == claimMarker) {
-        client.transaction(resilience.rpc) {
+        client.transaction(closableRpc) {
           If(
             equalTo(claimKey, CmpTarget.value(claimMarker.asByteSequence)),
             equalTo(claimKey, CmpTarget.createRevision(marker.createRevision)),
@@ -591,30 +585,38 @@ class DistributedWorkQueue
     return !deadline.hasPassed()
   }
 
-  // The consumer lease's current id, creating the lease (and sweeper) on first use. A
-  // close() that raced that creation skipped the half-built lease, so it is released here
-  // rather than claiming under a lease created after close.
+  // The consumer lease's current id, creating the lease (and sweeper) on first use. A close()
+  // meanwhile may have come too early to see them, so they are released here, and nothing is
+  // claimed under that lease.
   private fun consumerLeaseId(): Long {
     checkCloseNotCalled()
-    val lease = consumerLease
-    if (closeCalled.load()) {
-      lease.close()
-      if (sweeperDelegate.isInitialized()) sweeper.shutdownNow()
-      throw EtcdRecipeRuntimeException("Work queue $queuePath closed while creating its consumer lease")
+    try {
+      return consumerLease.currentLeaseId.also { checkCloseNotCalled() }
+    } finally {
+      if (closeCalled.load()) releaseConsumer()
     }
-    return lease.currentLeaseId
+  }
+
+  // Stops what consuming started: the sweeper, and the consumer lease. Revoking that makes our
+  // unacked claims reclaimable at once.
+  private fun releaseConsumer() {
+    if (sweeperDelegate.isInitialized()) sweeper.shutdownNow()
+    if (consumerLeaseDelegate.isInitialized()) consumerLease.close()
   }
 
   private fun deadLetterExhausted(
     head: KeyValue,
     id: String,
     delivered: Int,
+    deadline: ComparableTimeMark?,
   ) {
     logger.warn { "Dead-lettering $id after $delivered deliveries" }
     val start = TimeSource.Monotonic.markNow()
-    client.transaction(resilience.rpc) {
-      If(equalTo(head.key, CmpTarget.modRevision(head.modRevision)))
-      Then(deleteOp(head.key), "$dlqPath/$id" setTo head.value)
+    rpcWithin(deadline) { rpc ->
+      client.transaction(rpc) {
+        If(equalTo(head.key, CmpTarget.modRevision(head.modRevision)))
+        Then(deleteOp(head.key), "$dlqPath/$id" setTo head.value)
+      }
     }
     resilience.metrics.recordQueue("dead-letter", queuePath, start.elapsedNow())
   }
@@ -630,17 +632,18 @@ class DistributedWorkQueue
   @Suppress("LoopWithTooManyJumpStatements")
   private fun reclaimOrphans(deadline: ComparableTimeMark?) {
     val claimedIds =
-      reading(deadline) { client.getChildrenKeys(claimedPath, rpc = it) }.map { it.substringAfterLast('/') }
+      rpcWithin(deadline) { client.getChildrenKeys(claimedPath, rpc = it) }.map { it.substringAfterLast('/') }
     if (claimedIds.isEmpty()) return
     val claimIds =
-      reading(deadline) { client.getChildrenKeys(claimsPath, rpc = it) }.mapTo(HashSet()) { it.substringAfterLast('/') }
+      rpcWithin(deadline) { client.getChildrenKeys(claimsPath, rpc = it) }
+        .mapTo(HashSet()) { it.substringAfterLast('/') }
     for (id in claimedIds) {
       if (id in claimIds) continue // still claimed
 
       val claimedKv =
-        reading(deadline) { client.getResponse("$claimedPath/$id", rpc = it) }.kvs.firstOrNull() ?: continue
+        rpcWithin(deadline) { client.getResponse("$claimedPath/$id", rpc = it) }.kvs.firstOrNull() ?: continue
       val payload = claimedKv.value
-      val attempts = reading(deadline) { client.getValue("$attemptsPath/$id", 0, it) }
+      val attempts = rpcWithin(deadline) { client.getValue("$attemptsPath/$id", 0, it) }
       val destination =
         if (attempts >= config.maxDeliveries) "$dlqPath/$id" else "$itemsPath/$id"
       if (attempts >= config.maxDeliveries) {
@@ -648,12 +651,14 @@ class DistributedWorkQueue
       }
       val start = TimeSource.Monotonic.markNow()
       val moved =
-        client.transaction(resilience.rpc) {
-          If(
-            "$claimsPath/$id".doesNotExist,
-            equalTo(claimedKv.key, CmpTarget.modRevision(claimedKv.modRevision)),
-          )
-          Then(deleteOp(claimedKv.key), destination setTo payload)
+        rpcWithin(deadline) { rpc ->
+          client.transaction(rpc) {
+            If(
+              "$claimsPath/$id".doesNotExist,
+              equalTo(claimedKv.key, CmpTarget.modRevision(claimedKv.modRevision)),
+            )
+            Then(deleteOp(claimedKv.key), destination setTo payload)
+          }
         }.isSucceeded
       if (moved && attempts >= config.maxDeliveries) {
         resilience.metrics.recordQueue("dead-letter", queuePath, start.elapsedNow())
@@ -674,6 +679,7 @@ class DistributedWorkQueue
       }
       sweepFailing.store(false)
     } catch (e: Throwable) {
+      if (closableRpcs.hasEnded) return // close() ended its RPC, or interrupted this thread
       if (sweepFailing.compareAndSet(false, true)) {
         logger.warn(e) { "Reclaim sweep failed; retrying every ${config.sweepInterval}" }
         recordException(e)
@@ -699,9 +705,11 @@ class DistributedWorkQueue
       }
       if (readyAt > System.currentTimeMillis()) return
       val itemKey = newItemKey(itemsPath, readyAt)
-      client.transaction(resilience.rpc) {
-        If(equalTo(head.key, CmpTarget.modRevision(head.modRevision)), itemKey.doesNotExist)
-        Then(deleteOp(head.key), itemKey setTo head.value)
+      rpcWithin(deadline) { rpc ->
+        client.transaction(rpc) {
+          If(equalTo(head.key, CmpTarget.modRevision(head.modRevision)), itemKey.doesNotExist)
+          Then(deleteOp(head.key), itemKey setTo head.value)
+        }
       }
       // win or lose, re-read: the next head may also be mature
     }
@@ -729,10 +737,10 @@ class DistributedWorkQueue
     }
 
   private fun delayedHead(deadline: ComparableTimeMark?): KeyValue? =
-    reading(deadline) { client.getFirstChild(delayedPath, SortTarget.KEY, it) }.kvs.firstOrNull()
+    rpcWithin(deadline) { client.getFirstChild(delayedPath, SortTarget.KEY, it) }.kvs.firstOrNull()
 
   private fun hasItems(deadline: ComparableTimeMark?): Boolean =
-    reading(deadline) { client.getFirstChild(itemsPath, SortTarget.KEY, it) }.kvs.isNotEmpty()
+    rpcWithin(deadline) { client.getFirstChild(itemsPath, SortTarget.KEY, it) }.kvs.isNotEmpty()
 
   private fun readyMillisOf(basename: String): Long? = basename.substringBefore('-').toLongOrNull()
 
@@ -872,13 +880,7 @@ class DistributedWorkQueue
   override fun doClose() {
     // Release parked receives; each then fails instead of claiming for a closed instance
     parkedReceives.forEach { it.countDown() }
-    if (sweeperDelegate.isInitialized()) {
-      sweeper.shutdownNow()
-    }
-    if (consumerLeaseDelegate.isInitialized()) {
-      // Revokes the consumer lease: our unacked claims become reclaimable at once
-      consumerLease.close()
-    }
+    releaseConsumer()
   }
 
   companion object {
