@@ -114,10 +114,10 @@ abstract class AbstractQueue(
   // the head: the entries of an enqueueAll batch share one revision and their keys follow
   // argument order, while etcd's sort doesn't promise a stable order among them.
   //
-  // [deadline] bounds the reads only: the delete that takes an item is never cut short, since
-  // it could still commit after its caller had given up, and the item would be lost.
+  // [deadline] and close() end the reads only: the delete that takes an item is never cut short,
+  // since it could still commit after its caller had given up, and the item would be lost.
   private fun readHead(deadline: ComparableTimeMark?): Head =
-    rpcWithin(resilience.rpc, deadline) { rpc ->
+    rpcWithin(closableRpc, deadline) { rpc ->
       if (target == SortTarget.KEY) readKeyOrderHead(rpc) else readRevisionOrderHead(rpc)
     }
 
@@ -177,7 +177,7 @@ abstract class AbstractQueue(
   val size: Int get() = size(resilience.rpc)
 
   /** [size] under [rpc], such as the single short attempt of [RpcResilience.PROBE] for a gauge. */
-  fun size(rpc: RpcResilience): Int = client.getChildCount(queuePath, rpc).toInt()
+  fun size(rpc: RpcResilience): Int = client.getChildCount(queuePath, untilClosed(rpc)).toInt()
 
   // The single consumption loop: a null [deadline] never expires (the unbounded
   // take), otherwise the wait is bounded and an expired deadline yields null. Returns

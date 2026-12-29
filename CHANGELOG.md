@@ -33,10 +33,11 @@ callers now need Kotlin 2.4 or newer.
 - `close()` ends some calls that are waiting for etcd on another thread, rather than wait for
   them: `DistributedBarrier.setBarrier()` and `removeBarrier()`, registering or updating a
   service, `ServiceDiscovery`'s queries, a lock's `isLocked`, a semaphore's `availablePermits()`,
-  and the `start()` of a cache, `ServiceProvider`, `TransientKeyValue`, or `LeaderObserver`. That
-  call throws `EtcdRecipeRuntimeException` (`registerService()`, its usual `EtcdRecipeException`).
-  An ended `removeBarrier()` or `updateService()` may still have taken effect, like one that timed
-  out.
+  a counted barrier's `waiterCount`, every read that a queue or a `DistributedAtomicLong` makes,
+  `PathChildrenCache.rebuild()`, and the `start()` of a cache, `ServiceProvider`,
+  `TransientKeyValue`, or `LeaderObserver`. That call throws `EtcdRecipeRuntimeException`
+  (`registerService()`, its usual `EtcdRecipeException`). An ended `removeBarrier()` or
+  `updateService()` may still have taken effect, like one that timed out.
 - `PathChildrenCache.start(NORMAL)` makes one small read, so it now throws when etcd can't be
   reached. The cache can then be started again.
 - A `TypedPathChildrenCache` listener now receives a `CHILD_REMOVED` event with null `data`
@@ -110,8 +111,15 @@ Waiting and recovery:
   another thread, which took about two and a half minutes with the default retries. It ends the
   calls listed under "Behavior changes to know about". A thread in
   `DistributedBarrier.waitOnBarrier` is released, and the wait returns false, even while it is
-  waiting for etcd to answer. A `DistributedPriorityQueue.enqueue` goes on without holding up
-  `close()`.
+  waiting for etcd to answer. A `DistributedPriorityQueue.enqueue` that has sent its item goes on
+  without holding up `close()`.
+- While etcd is unreachable, a thread that is reading a queue, a counter, or a counted barrier's
+  `waiterCount` gives up as soon as another thread closes it. It could stay stuck for about two and
+  a half minutes after `close()` had returned. A write that has been sent (a take, a claim, an
+  enqueue, an `ack()`, a counter update) isn't ended, or an item could be lost: it takes at most one
+  attempt, 30 seconds by default.
+- Closing a `DistributedWorkQueue` during an outage no longer adds the reclaim sweep that it stops
+  to `exceptions`.
 - A `PathChildrenCache` listener still handling `INITIALIZED` holds up `close()` for at most five
   seconds, and no listener is called after that.
 - Closing a recipe ends the re-creation of its key after a lost lease, and a cache's re-read after

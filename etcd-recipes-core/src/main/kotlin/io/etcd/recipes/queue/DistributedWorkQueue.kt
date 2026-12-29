@@ -52,6 +52,7 @@ import io.etcd.recipes.common.getValue
 import io.etcd.recipes.common.hasPassed
 import io.etcd.recipes.common.isLeaseNotFound
 import io.etcd.recipes.common.isRefusal
+import io.etcd.recipes.common.isRpcEnded
 import io.etcd.recipes.common.putOption
 import io.etcd.recipes.common.rpcWithin
 import io.etcd.recipes.common.selfHealingKeepAlive
@@ -169,7 +170,7 @@ class DistributedWorkQueue
           config.visibilityTimeoutSecs.seconds,
           resilience.lease,
           leaseListener = { event -> onLeaseEvent(event) },
-          rpc = resilience.rpc,
+          rpc = closableRpc,
         ) { true }
       }
     }
@@ -287,17 +288,17 @@ class DistributedWorkQueue
   /** The current dead letters (items that exhausted [WorkQueueConfig.maxDeliveries]). */
   fun deadLetters(): List<DeadLetter> {
     checkCloseNotCalled()
-    return client.getKeyValuePairs("$dlqPath/", getOption { isPrefix(true) }, resilience.rpc)
+    return client.getKeyValuePairs("$dlqPath/", getOption { isPrefix(true) }, closableRpc)
       .map { (key, value) ->
         val id = key.substringAfterLast('/')
-        DeadLetter(id, value, client.getValue("$attemptsPath/$id", 0, resilience.rpc))
+        DeadLetter(id, value, client.getValue("$attemptsPath/$id", 0, closableRpc))
       }
   }
 
   /** Returns a dead letter to the queue with a fresh attempt count. */
   fun requeueDeadLetter(id: String): Boolean {
     checkCloseNotCalled()
-    val kv = client.getResponse("$dlqPath/$id", rpc = resilience.rpc).kvs.firstOrNull() ?: return false
+    val kv = client.getResponse("$dlqPath/$id", rpc = closableRpc).kvs.firstOrNull() ?: return false
     return client.transaction(resilience.rpc) {
       If(equalTo(kv.key, CmpTarget.modRevision(kv.modRevision)))
       Then(
@@ -311,7 +312,7 @@ class DistributedWorkQueue
   /** Discards a dead letter permanently. */
   fun purgeDeadLetter(id: String): Boolean {
     checkCloseNotCalled()
-    val kv = client.getResponse("$dlqPath/$id", rpc = resilience.rpc).kvs.firstOrNull() ?: return false
+    val kv = client.getResponse("$dlqPath/$id", rpc = closableRpc).kvs.firstOrNull() ?: return false
     return client.transaction(resilience.rpc) {
       If(equalTo(kv.key, CmpTarget.modRevision(kv.modRevision)))
       Then(deleteOp(kv.key), deleteOp("$attemptsPath/$id".asByteSequence))
@@ -398,8 +399,8 @@ class DistributedWorkQueue
       null
     }
 
-  // [deadline] bounds the reads only. A transaction is never cut short: a claim, say, could
-  // still commit after its caller had given up, and hold its item.
+  // [deadline] and close() end the reads only. A transaction is never cut short: a claim, say,
+  // could still commit after its caller had given up, and hold its item.
   @Suppress("ReturnCount")
   private fun receiveBefore(deadline: ComparableTimeMark?): WorkItem? {
     val start = TimeSource.Monotonic.markNow()
@@ -416,11 +417,12 @@ class DistributedWorkQueue
     }
   }
 
-  // [read] with the time left before [deadline], or all of the RPC budget when there is none
+  // [read] with the time left before [deadline], or all of the RPC budget when there is none.
+  // Either way, close() ends it.
   private inline fun <T> reading(
     deadline: ComparableTimeMark?,
     read: (RpcResilience) -> T,
-  ): T = rpcWithin(resilience.rpc, deadline, read)
+  ): T = rpcWithin(closableRpc, deadline, read)
 
   private fun recordReceive(start: ComparableTimeMark) =
     resilience.metrics.recordQueue("receive", queuePath, start.elapsedNow())
@@ -516,7 +518,7 @@ class DistributedWorkQueue
     try {
       val marker =
         try {
-          client.getResponse("$claimsPath/${claim.id}", rpc = resilience.rpc).kvs.firstOrNull()
+          client.getResponse("$claimsPath/${claim.id}", rpc = closableRpc).kvs.firstOrNull()
         } catch (e: Exception) {
           logger.debug(e) { "Couldn't re-read the claim on ${claim.id} after an ambiguous commit" }
           null
@@ -546,8 +548,8 @@ class DistributedWorkQueue
   private fun releaseUnresolvedClaims() {
     unresolvedClaims.forEach { (claimMarker, claim) ->
       val claimKey = "$claimsPath/${claim.id}"
-      val item = client.getResponse("$itemsPath/${claim.id}", rpc = resilience.rpc).kvs.firstOrNull()
-      val marker = client.getResponse(claimKey, rpc = resilience.rpc).kvs.firstOrNull()
+      val item = client.getResponse("$itemsPath/${claim.id}", rpc = closableRpc).kvs.firstOrNull()
+      val marker = client.getResponse(claimKey, rpc = closableRpc).kvs.firstOrNull()
       if (marker != null && marker.value.asString == claimMarker) {
         client.transaction(resilience.rpc) {
           If(
@@ -592,17 +594,24 @@ class DistributedWorkQueue
   }
 
   // The consumer lease's current id, creating the lease (and sweeper) on first use. A
-  // close() that raced that creation skipped the half-built lease, so it is released here
-  // rather than claiming under a lease created after close.
+  // close() that raced that creation, or ended it, may have missed what was only half built, so
+  // that is released here rather than claiming under a lease created after close.
   private fun consumerLeaseId(): Long {
     checkCloseNotCalled()
-    val lease = consumerLease
+    val lease = runCatching { consumerLease }
     if (closeCalled.load()) {
-      lease.close()
-      if (sweeperDelegate.isInitialized()) sweeper.shutdownNow()
-      throw EtcdRecipeRuntimeException("Work queue $queuePath closed while creating its consumer lease")
+      releaseConsumer()
+      val cause = lease.exceptionOrNull()
+      throw EtcdRecipeRuntimeException("Work queue $queuePath closed while creating its consumer lease", cause)
     }
-    return lease.currentLeaseId
+    return lease.getOrThrow().currentLeaseId
+  }
+
+  // Stops what consuming started: the sweeper, and the consumer lease. Revoking that makes our
+  // unacked claims reclaimable at once.
+  private fun releaseConsumer() {
+    if (sweeperDelegate.isInitialized()) sweeper.shutdownNow()
+    if (consumerLeaseDelegate.isInitialized()) consumerLease.close()
   }
 
   private fun deadLetterExhausted(
@@ -674,6 +683,7 @@ class DistributedWorkQueue
       }
       sweepFailing.store(false)
     } catch (e: Throwable) {
+      if (e.isRpcEnded()) return // closed meanwhile
       if (sweepFailing.compareAndSet(false, true)) {
         logger.warn(e) { "Reclaim sweep failed; retrying every ${config.sweepInterval}" }
         recordException(e)
@@ -872,13 +882,7 @@ class DistributedWorkQueue
   override fun doClose() {
     // Release parked receives; each then fails instead of claiming for a closed instance
     parkedReceives.forEach { it.countDown() }
-    if (sweeperDelegate.isInitialized()) {
-      sweeper.shutdownNow()
-    }
-    if (consumerLeaseDelegate.isInitialized()) {
-      // Revokes the consumer lease: our unacked claims become reclaimable at once
-      consumerLease.close()
-    }
+    releaseConsumer()
   }
 
   companion object {

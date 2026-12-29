@@ -59,6 +59,12 @@ open class EtcdConnector(
    */
   internal val closableRpc: RpcResilience = resilience.rpc.until(closableRpcs)
 
+  /**
+   * [rpc] for a read that may also be made on a closed recipe: [close] ends one that is in progress,
+   * as with [closableRpc], but not one that starts later.
+   */
+  internal fun untilClosed(rpc: RpcResilience): RpcResilience = if (isClosed) rpc else rpc.until(closableRpcs)
+
   protected fun checkCloseNotCalled() {
     if (closeCalled.load()) throw EtcdRecipeRuntimeException("close() already called")
   }

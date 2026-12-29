@@ -128,7 +128,7 @@ constructor(
   // dispatcher thread it would kill the callback outright). close() does not close the
   // client, so these stay valid afterward. The public getter below keeps the check.
   // currentRound() is the round in progress (/ready's createRevision), or null when there is none.
-  private fun currentRound(rpc: RpcResilience = resilience.rpc): Long? =
+  private fun currentRound(rpc: RpcResilience): Long? =
     client.getResponse(readyPath, rpc = rpc).kvs.firstOrNull()?.createRevision
 
   private fun roundPath(round: Long) = waitingPath.appendToPath(round.toString())
@@ -137,8 +137,8 @@ constructor(
   val waiterCount: Long
     get() {
       checkCloseNotCalled()
-      val round = currentRound() ?: return 0L
-      return client.getChildCount(roundPath(round), resilience.rpc)
+      val round = currentRound(closableRpc) ?: return 0L
+      return client.getChildCount(roundPath(round), closableRpc)
     }
 
   // Joins the round in progress, or starts one, and returns it. Retried on a transient failure,

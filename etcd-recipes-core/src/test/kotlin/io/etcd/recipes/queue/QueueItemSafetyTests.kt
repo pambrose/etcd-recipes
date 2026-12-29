@@ -133,6 +133,31 @@ class QueueItemSafetyTests : StringSpec() {
       }
     }
 
+    "an item can be put back after its queue was closed" {
+      connectToEtcd(urls) { client ->
+        val path = "$base/closed"
+        client.deleteChildren(path)
+        val priority = DistributedPriorityQueue(client, "$path/priority", minimumWaitTime = 0.milliseconds)
+        priority.enqueue("cancelled", 1)
+        val taken = priority.takeEntry(null).shouldNotBeNull()
+        priority.enqueue("new", 1) // reuses the taken key, so putting the item back takes a new one
+        priority.close()
+        priority.restoreTaken(taken)
+        priority.exceptions.shouldBeEmpty()
+        DistributedPriorityQueue(client, "$path/priority", minimumWaitTime = 0.milliseconds).use { queue ->
+          queue.drain() shouldBe ["new", "cancelled"]
+        }
+
+        val fifo = DistributedQueue(client, "$path/fifo")
+        fifo.enqueue("cancelled")
+        val takenFirst = fifo.takeEntry(null).shouldNotBeNull()
+        fifo.close()
+        fifo.restoreTaken(takenFirst)
+        DistributedQueue(client, "$path/fifo").use { queue -> queue.drain() shouldBe ["cancelled"] }
+        client.deleteChildren(path)
+      }
+    }
+
     "an enqueue never overwrites an item put back under the key it chose" {
       connectToEtcd(urls) { etcd ->
         val path = "$base/overwrite"

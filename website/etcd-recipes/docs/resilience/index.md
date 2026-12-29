@@ -190,8 +190,10 @@ limited to that lease's TTL: past that, etcd has dropped the lease by itself. A 
 several leases gives them up at the same time.
 
 Closing a recipe doesn't wait for its RPCs on other threads. A `start()`, a registration, a lock
-acquisition, or a `ServiceDiscovery` query that is still waiting for etcd is ended, by throwing
-`EtcdRecipeRuntimeException` (`registerService()` throws its usual `EtcdRecipeException`).
+acquisition, or a read (a `ServiceDiscovery` query, a queue looking for its next item, a counter's
+value) that is still waiting for etcd is ended, by throwing `EtcdRecipeRuntimeException`
+(`registerService()` throws its usual `EtcdRecipeException`). A queue's or a counter's write that has
+been sent isn't, since its outcome matters: it goes on for at most one attempt.
 
 ## Watch recovery
 

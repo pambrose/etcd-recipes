@@ -21,6 +21,8 @@ package io.etcd.recipes.common
 import io.etcd.recipes.barrier.DistributedBarrier
 import io.etcd.recipes.barrier.DistributedBarrierWithCount
 import io.etcd.recipes.cache.NodeCache
+import io.etcd.recipes.cache.PathChildrenCache
+import io.etcd.recipes.counter.DistributedAtomicLong
 import io.etcd.recipes.discovery.ServiceCache
 import io.etcd.recipes.discovery.ServiceDiscovery
 import io.etcd.recipes.discovery.ServiceInstance
@@ -31,11 +33,19 @@ import io.etcd.recipes.keyvalue.TransientKeyValue
 import io.etcd.recipes.lock.DistributedMutex
 import io.etcd.recipes.lock.DistributedReadWriteLock
 import io.etcd.recipes.lock.DistributedSemaphore
+import io.etcd.recipes.queue.DistributedPriorityQueue
+import io.etcd.recipes.queue.DistributedQueue
+import io.etcd.recipes.queue.DistributedWorkQueue
+import io.etcd.recipes.queue.WorkQueueConfig
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldBeEmpty
+import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.atomics.AtomicReference
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
@@ -45,6 +55,7 @@ import kotlin.time.Duration.Companion.seconds
  * - it ends a call that is stuck in an RPC, rather than wait for the monitor that call holds or
  *   leave its thread stuck until the retries run out (about two and a half minutes with the default
  *   budget);
+ * - it doesn't end a write whose outcome matters once it is sent, such as a queue's take;
  * - what it has to give up in etcd takes one lease TTL in all, not one for each registration,
  *   waiter, or hold.
  */
@@ -185,6 +196,112 @@ class OutageCloseTests : StringSpec() {
         val semaphore = DistributedSemaphore(client, path, 1, LOCK_TTL_SECS)
         StuckCall(semaphore, client.beforeGet) { semaphore.availablePermits() }
       },
+      "a queue's dequeue()" to { client, path ->
+        val queue = DistributedQueue(client, path)
+        StuckCall(queue, client.beforeGet) { queue.dequeue() }
+      },
+      "a queue's dequeue() that is looking again as it starts to wait" to { client, path ->
+        val queue = DistributedQueue(client, path)
+        StuckCall(queue, client.afterWatch) { queue.dequeue() }
+      },
+      "a queue's poll()" to { client, path ->
+        val queue = DistributedQueue(client, path)
+        StuckCall(queue, client.beforeGet) { queue.poll(1.minutes) }
+      },
+      "a queue's size" to { client, path ->
+        val queue = DistributedQueue(client, path)
+        StuckCall(queue, client.beforeGet) { queue.size }
+      },
+      "a priority queue's tryDequeue()" to { client, path ->
+        val queue = DistributedPriorityQueue(client, path, minimumWaitTime = 0.milliseconds)
+        StuckCall(queue, client.beforeGet) { queue.tryDequeue() }
+      },
+      "a priority queue's enqueue() that is choosing its key" to { client, path ->
+        val queue = DistributedPriorityQueue(client, path, minimumWaitTime = 0.milliseconds)
+        StuckCall(queue, client.beforeGet) { queue.enqueue("job", 1) }
+      },
+      "a work queue's receive()" to { client, path ->
+        val queue = DistributedWorkQueue(client, path)
+        StuckCall(queue, client.beforeGet) { queue.receive() }
+      },
+      "a work queue's receive() that is looking again as it starts to wait" to { client, path ->
+        val queue = DistributedWorkQueue(client, path)
+        StuckCall(queue, client.afterWatch) { queue.receive() }
+      },
+      "a work queue's receive() that is granting its lease" to { client, path ->
+        val queue = DistributedWorkQueue(client, path)
+        queue.enqueue("job")
+        StuckCall(queue, client.beforeLeaseGrant) { queue.receive() }
+      },
+      "a work queue's deadLetters()" to { client, path ->
+        val queue = DistributedWorkQueue(client, path)
+        StuckCall(queue, client.beforeGet) { queue.deadLetters() }
+      },
+      "a work queue's requeueDeadLetter()" to { client, path ->
+        val queue = DistributedWorkQueue(client, path)
+        StuckCall(queue, client.beforeGet) { queue.requeueDeadLetter("id") }
+      },
+      "a work queue's purgeDeadLetter()" to { client, path ->
+        val queue = DistributedWorkQueue(client, path)
+        StuckCall(queue, client.beforeGet) { queue.purgeDeadLetter("id") }
+      },
+      "a counter's get()" to { client, path ->
+        val counter = DistributedAtomicLong(client, path).start()
+        StuckCall(counter, client.beforeGet) { counter.get() }
+      },
+      "a counter's first get(), which creates it" to { client, path ->
+        val counter = DistributedAtomicLong(client, path)
+        StuckCall(counter, client.beforeTxn) { counter.get() }
+      },
+      "a counter's increment() that is reading it" to { client, path ->
+        val counter = DistributedAtomicLong(client, path).start()
+        StuckCall(counter, client.beforeGet) { counter.increment() }
+      },
+      "a counted barrier's waiterCount" to { client, path ->
+        val barrier = DistributedBarrierWithCount(client, path, memberCount = 2)
+        StuckCall(barrier, client.beforeGet) { barrier.waiterCount }
+      },
+      "the getAllInstances() of a provider that wasn't started" to { client, path ->
+        val provider = ServiceProvider(client, "$path/names", "svc")
+        StuckCall(provider, client.beforeGet) { provider.getAllInstances() }
+      },
+      "a PathChildrenCache's rebuild()" to { client, path ->
+        val cache = PathChildrenCache(client, path).start(buildInitial = true)
+        StuckCall(cache, client.beforeGet) { cache.rebuild() }
+      },
+    )
+
+  // Calls that have sent a write etcd may still apply, whose caller has to learn whether it did
+  private val sentWrites =
+    mapOf<String, (HookedClient, String) -> StuckCall>(
+      "a queue's take" to { client, path ->
+        val queue = DistributedQueue(client, path, SHORT_RPCS)
+        queue.enqueue("job")
+        StuckCall(queue, client.beforeTxn) { queue.dequeue() }
+      },
+      "a queue's enqueue()" to { client, path ->
+        val queue = DistributedQueue(client, path, SHORT_RPCS)
+        StuckCall(queue, client.beforeTxn) { queue.enqueue("job") }
+      },
+      "a priority queue's enqueue()" to { client, path ->
+        val queue = DistributedPriorityQueue(client, path, minimumWaitTime = 0.milliseconds, resilience = SHORT_RPCS)
+        StuckCall(queue, client.beforeTxn) { queue.enqueue("job", 1) }
+      },
+      "a work queue's claim" to { client, path ->
+        val queue = DistributedWorkQueue(client, path, SHORT_CLAIMS, SHORT_RPCS)
+        queue.enqueue("job")
+        StuckCall(queue, client.beforeTxn) { queue.receive() }
+      },
+      "a work item's ack()" to { client, path ->
+        val queue = DistributedWorkQueue(client, path, SHORT_CLAIMS, SHORT_RPCS)
+        queue.enqueue("job")
+        val item = queue.receive(10.seconds).shouldNotBeNull()
+        StuckCall(queue, client.beforeTxn) { item.ack() }
+      },
+      "a counter's update" to { client, path ->
+        val counter = DistributedAtomicLong(client, path, resilience = SHORT_RPCS).start()
+        StuckCall(counter, client.beforeTxn) { counter.increment() }
+      },
     )
 
   private class Holder(
@@ -249,6 +366,106 @@ class OutageCloseTests : StringSpec() {
       }
     }
 
+    // One outage for all of them, since each takes as long as an RPC may
+    "close() doesn't end a write whose outcome matters" {
+      connectToEtcd(urls) { etcd ->
+        etcd.deleteChildren("$base/sent")
+        val prepared =
+          sentWrites.entries.mapIndexed { index, (name, prepare) ->
+            val client = HookedClient(etcd)
+            Triple(name, client, prepare(client, "$base/sent/$index"))
+          }
+        val calls =
+          prepared.map { (name, client, stuckCall) ->
+            val stuck = client.unreachableFrom(stuckCall.from)
+            val outcome = inBackground(stuckCall.call)
+            stuck.awaitOrFail(10.seconds, name)
+            name to outcome
+          }
+        Thread.sleep(200) // let the writes be sent
+        val closing = prepared.map { (_, _, stuckCall) -> inBackground { stuckCall.recipe.close() } }
+        closing.forEach { it.get().getOrThrow() }
+        val ended =
+          calls.filter { (_, outcome) ->
+            outcome.get(10, TimeUnit.SECONDS).exceptionOrNull().shouldNotBeNull().isRpcEnded()
+          }
+        ended.map { (name, _) -> name }.shouldBeEmpty()
+        etcd.deleteChildren("$base/sent")
+      }
+    }
+
+    "close() ends a receive() that is finding out whether its claim landed" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/unresolved-claim"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        val queue = DistributedWorkQueue(client, path, SHORT_CLAIMS)
+        queue.enqueue("job")
+        val stuck = CountDownLatch(1)
+        client.loseNextTxnResponse.store(true)
+        client.beforeTxn.store {
+          client.beforeGet.store {
+            client.isUnreachable.store(true)
+            stuck.countDown()
+          }
+        }
+        val outcome = inBackground { queue.receive() }
+        stuck.awaitOrFail(10.seconds, "the claim's re-read")
+        Thread.sleep(200) // let it go unanswered
+        withClue("close() waited for it") { finishesWithin(10) { queue.close() } shouldBe true }
+        withClue("it outlived close()") { pollUntil(5.seconds) { outcome.isDone } shouldBe true }
+        outcome.get().isFailure shouldBe true
+        DistributedWorkQueue(etcd, path).use { other ->
+          withClue("the closed queue kept its claim on the item") {
+            pollUntil(10.seconds) { other.tryReceive()?.ack() == true } shouldBe true
+          }
+        }
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "close() doesn't report the reclaim sweep that it ends" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/ended-sweep"
+        etcd.deleteChildren(path)
+        val client = HookedClient(etcd)
+        val config = WorkQueueConfig(visibilityTimeoutSecs = SHORT_TTL_SECS, sweepInterval = 500.milliseconds)
+        val queue = DistributedWorkQueue(client, path, config)
+        queue.enqueue("job")
+        queue.receive(10.seconds).shouldNotBeNull().ack() shouldBe true // starts the sweeper
+        client.unreachableFrom(client.beforeGet).awaitOrFail(10.seconds, "a sweep")
+        Thread.sleep(200) // let its read go unanswered
+        withClue("close() waited for it") { finishesWithin(10) { queue.close() } shouldBe true }
+        Thread.sleep(500)
+        queue.exceptions.shouldBeEmpty()
+        etcd.deleteChildren(path)
+      }
+    }
+
+    "the reads that work on a closed recipe still do" {
+      connectToEtcd(urls) { etcd ->
+        val path = "$base/closed-reads"
+        etcd.deleteChildren(path)
+        val queue = DistributedQueue(etcd, "$path/queue").apply { enqueue("job") }
+        queue.close()
+        queue.size shouldBe 1
+
+        ServiceRegistry(etcd, "$path/services").use { registry ->
+          registry.registerService(ServiceInstance("svc", "{}"))
+          val provider = ServiceProvider(etcd, "$path/services/names", "svc")
+          provider.close()
+          provider.getAllInstances().size shouldBe 1
+        }
+
+        val cache = PathChildrenCache(etcd, "$path/cache").start(buildInitial = true)
+        cache.close()
+        etcd.putValue("$path/cache/child", "value")
+        cache.rebuild()
+        cache.currentDataAsMap.keys shouldBe setOf("child")
+        etcd.deleteChildren(path)
+      }
+    }
+
     // One outage for all of them, since each takes a TTL to close
     "close() gives up everything a recipe holds at the same time when etcd is unreachable" {
       connectToEtcd(urls) { etcd ->
@@ -286,5 +503,10 @@ class OutageCloseTests : StringSpec() {
 
     // Short, since an aborted acquisition gives up its lease, which takes this long in an outage
     const val LOCK_TTL_SECS = 2L
+
+    // For a call that close() doesn't end: it lasts as long as one unanswered attempt
+    val SHORT_RPCS = ResilienceConfig(rpc = RpcResilience(RetryPolicy.never, operationTimeout = 2.seconds))
+    const val SHORT_TTL_SECS = 2L
+    val SHORT_CLAIMS = WorkQueueConfig(visibilityTimeoutSecs = SHORT_TTL_SECS)
   }
 }

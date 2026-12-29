@@ -385,7 +385,7 @@ class PathChildrenCache
    * already applied is re-read rather than applied, so a concurrent event is never undone.
    */
   fun rebuild() {
-    reconcile(emitEvents = false, resilience.rpc)
+    reconcile(emitEvents = false, untilClosed(resilience.rpc))
   }
 
   // Snapshot etcd's current children, reconcile the live map in place, and return the
