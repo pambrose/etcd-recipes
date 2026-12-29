@@ -41,12 +41,11 @@ jobs:
   test:
     name: build & test
     runs-on: ubuntu-latest
-    # The Testcontainers suite has been running 23-26 min on a 2-core runner for
-    # a while, so 30 left only a few minutes of headroom and any small addition
-    # tipped it over: the job would be killed after every test had already passed.
-    # This is a slow suite by nature (forkEvery=1, a container per fault-injection
-    # class), so give it real headroom rather than shaving the margin again.
-    timeout-minutes: 45
+    # The Testcontainers suite usually takes 28-31 min on a 2-core runner, and has
+    # taken 40 on a slow one. It's slow by nature (forkEvery=1, a container per
+    # fault-injection class), so give it real headroom, or the job is killed with
+    # every test passing. Keep this above the test task's timeout in build.gradle.kts.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

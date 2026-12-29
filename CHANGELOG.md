@@ -234,6 +234,8 @@ Leader election:
 - CI's full test run on master leaves out the Lincheck model checks (`-PskipLincheck`).
   They're CPU-heavy, and on a 2-core runner they pushed the suite past its 40-minute
   timeout. They still run locally with `make tests` and `make tests-tc`.
+- That test run may take 55 minutes (from 40), and its job 60 (from 45): on a slow runner, a run
+  whose tests all passed came within about three minutes of the limit.
 - A zizmor workflow audits the GitHub Actions workflows on every pull request and master
   push; `make zizmor` runs the same zizmor release locally.
 - Every action in the workflows is pinned to a commit SHA, with its release in a trailing
