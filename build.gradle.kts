@@ -35,6 +35,13 @@ plugins {
     alias(libs.plugins.kover)
     alias(libs.plugins.detekt) apply false
     alias(libs.plugins.maven.publish) apply false
+    alias(libs.plugins.pambrose.advisories)
+}
+
+// `make advisories` checks the published modules, not these two
+advisories {
+    exclude(examplesModule)
+    exclude(":$libraryName-test-runners")
 }
 
 // Version and group are defined in gradle.properties; also update the version refs in README.md

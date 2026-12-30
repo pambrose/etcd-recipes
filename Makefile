@@ -1,6 +1,6 @@
 .PHONY: default help tla clean clean-all stop etcd-start etcd-stop build tests tests-tc tests-container all-tests coverage kdocs \
         site clean-site check-site upgrade-site docs-check \
-        lint detekt detekt-baseline zizmor api-check api-dump refresh versions versions-all publish-local publish-local-snapshot \
+        lint detekt detekt-baseline zizmor advisories api-check api-dump refresh versions versions-all publish-local publish-local-snapshot \
         publish-snapshot publish-maven-central upgrade-wrapper \
         _check-gpg-env _check-maven-central-env _require-version _require-gradle-version
 
@@ -140,6 +140,9 @@ zizmor: ## Audit the GitHub Actions workflows with zizmor (the version CI runs)
 	if [ -n "$$token" ]; then export GH_TOKEN="$$token"; else unset GH_TOKEN; echo "No GitHub token: running the offline audits only"; fi; \
 	uvx zizmor@$(ZIZMOR_VERSION) .
 
+advisories: ## Check the published modules' libraries against security advisories (needs gh, logged in)
+	./gradlew advisories
+
 api-check: ## Check the published modules' public API against their api/ reference dumps
 	./gradlew checkKotlinAbi
 
@@ -168,7 +171,7 @@ publish-local-snapshot: _require-version ## Publish a -SNAPSHOT to ~/.m2/reposit
 publish-snapshot: _require-version _check-gpg-env _check-maven-central-env ## Publish a -SNAPSHOT to Maven Central (requires VERSION= and GPG)
 	$(GPG_ENV) $(MAVEN_CENTRAL_ENV) ./gradlew -PoverrideVersion=$(VERSION)-SNAPSHOT publishToMavenCentral
 
-publish-maven-central: _require-version _check-gpg-env _check-maven-central-env ## Publish and release the current version to Maven Central
+publish-maven-central: _require-version _check-gpg-env _check-maven-central-env advisories ## Publish and release the current version to Maven Central
 	$(GPG_ENV) $(MAVEN_CENTRAL_ENV) ./gradlew publishAndReleaseToMavenCentral
 
 # Gradle's documented upgrade procedure: the first run rewrites
