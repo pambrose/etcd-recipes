@@ -30,9 +30,9 @@ holds the thread takes in between, and a semaphore release never gives up someon
 permit while a lost one is outstanding.
 
 **Dependencies.** The core is built with Kotlin 2.5.0 and brings jetcd 0.8.8 and
-kotlinx-serialization 1.13.0, with every Netty module aligned on 4.2.16. The satellites
-track Spring Boot 4.2, Micrometer 1.18, Jackson 2.23, and Ktor 3.6.3. Gradle 9.9.4 builds it
-all.
+kotlinx-serialization 1.13.0, with every Netty module aligned on 4.2.22 and Vert.x
+raised to 4.5.38, for their security fixes. The satellites track Spring Boot 4.2, Micrometer
+1.18, Jackson 2.23, and Ktor 3.6.3. Gradle 9.9.4 builds it all.
 
 **A guarded public API.** Kotlin's ABI validation keeps a reference dump of each published
 module's API under `<module>/api/`. `check` and pull-request CI fail on any API change

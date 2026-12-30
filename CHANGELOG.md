@@ -188,9 +188,14 @@ Leader election:
 - `etcd-recipes-core`'s API brings jetcd 0.8.8 (from 0.8.7) and kotlinx-serialization
   1.13.0 (from 1.11.0); at runtime it uses Guava 33.8.0 (from 33.7.1), common-utils 6.1.0
   (from 5.1.0), and kotlin-logging 8.0.7 (from 8.0.4).
-- `etcd-recipes-core` aligns Netty on 4.2.16.Final, for Gradle and Maven builds. jetcd 0.8.8
+- `etcd-recipes-core` aligns Netty on 4.2.22.Final, for Gradle and Maven builds. jetcd 0.8.8
   asks for Netty 4.2 through gRPC and 4.1 through Vert.x, which otherwise puts two versions
-  of the same classes on the classpath.
+  of the same classes on the classpath. Both versions it asks for have security advisories,
+  two of them critical, that 4.2.22 fixes.
+- `etcd-recipes-core` raises Vert.x to 4.5.38, from the 4.5.32 that jetcd 0.8.8 asks for, for
+  its security fixes, in Gradle and Maven builds. Gradle builds also get jackson-core 2.21.10,
+  which Vert.x uses, for one more. A Maven build gets 2.21.9 unless something else in it sets
+  or brings in another version.
 - The satellites track Spring Boot 4.2.1 (from 4.1.1), Micrometer 1.18.1 (from 1.17.1),
   Jackson 2.23.1 (from 2.22.3), and Ktor 3.6.3 (from 3.6.0). Each is an `api` dependency
   of its own module, so it reaches your classpath at that version unless your build
