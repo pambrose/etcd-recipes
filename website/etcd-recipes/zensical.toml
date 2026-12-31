@@ -27,8 +27,9 @@ repo_url = "https://github.com/pambrose/etcd-recipes"
 repo_name = "pambrose/etcd-recipes"
 
 # The docs_dir lives at website/etcd-recipes/docs, not at the repo root, so the
-# edit_uri that Zensical would otherwise derive from the repo host is wrong.
-edit_uri = "edit/master/website/etcd-recipes/docs/"
+# edit_uri that Zensical would otherwise derive from the repo host is wrong. The
+# edit links open develop, where pull requests go.
+edit_uri = "edit/develop/website/etcd-recipes/docs/"
 
 copyright = """
 Copyright &copy; 2026 Paul Ambrose &ndash; Licensed under the Apache License 2.0

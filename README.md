@@ -656,7 +656,10 @@ make docs-check         # compile the doc snippets + build the site strictly
 GitHub CI compiles and lints pull requests, checks the public API against the `api/` dumps,
 audits the workflows with zizmor, and runs the TLA+ models, but does not run the test suite,
 which takes 30+ minutes on a hosted runner. Run `make tests-tc` and confirm it passes
-before a PR merges; pushes to `master` still run the full suite.
+before a PR merges; each push to `develop` or `master` runs the full suite.
+
+Pull requests go to `develop`. `master` holds the last release and moves only when the next one
+is made; see [Contributing](https://pambrose.github.io/etcd-recipes/contributing/#branches).
 
 `make tests` and the examples expect a local etcd at `http://localhost:2379`. Start one with:
 

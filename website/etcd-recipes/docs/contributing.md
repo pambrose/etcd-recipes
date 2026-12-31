@@ -175,6 +175,22 @@ Run `make docs-check` and you are done.
     against `zensical.toml`'s location, so `zensical build -f website/etcd-recipes/zensical.toml`
     from the repo root finds no snippets. Every `make` target cds first.
 
+## Branches
+
+Pull requests go to `develop`, which holds everything merged for the next release. `master`,
+the default branch, holds the last release: it's what GitHub shows visitors, and what this
+site is built from. GitHub offers `master` as a new pull request's base, so name `develop`:
+
+```bash
+git fetch origin
+git switch --no-track -c my-change origin/develop
+gh pr create --base develop
+```
+
+A pull request into `master` fails the **Check base branch** job unless its branch is a
+`hotfix/` one. Move one that was opened there with `gh pr edit <number> --base develop`.
+Dependabot's security updates always open against `master`, so they need that too.
+
 ## Versioning
 
 The library version lives in `gradle.properties`; Kotlin and dependency versions in
@@ -191,10 +207,56 @@ git grep -F '0.13.1'   # find every reference to the outgoing version
 
 is the reliable way to catch them; do not rely on the list of files staying accurate.
 
-`make publish-maven-central` then signs every module, publishes it, and releases it to
-Maven Central (`make publish-snapshot` publishes a `-SNAPSHOT` of the version instead).
-Both need `GPG_SIGNING_KEY_ID` naming a key in the local GPG keyring, and they read their
-secrets from the macOS keychain:
+## Releasing
+
+Merge those changes to `develop`, wait for CI to pass there, then, from an up-to-date
+`develop`:
+
+1. `make release-check` publishes nothing. It fails unless the checkout is clean and is what
+   `origin/develop` has, CI passed for the commit with the full test suite, the version isn't
+   tagged on another commit, and `master` can fast-forward to it.
+2. `make publish-maven-central` signs every module, publishes it, and releases it to Maven
+   Central.
+3. `make release-tag` tags the commit with the version and pushes the tag.
+4. `gh release create <version> --verify-tag --title v<version>` creates the GitHub release on
+   that tag. Without the tag, it would tag `master`, the previous release, and a pushed tag
+   can't be moved or deleted.
+5. `make release-promote` fast-forwards `master` to the release. CI runs there, and once it
+   passes, this site deploys.
+
+`master` moves only by that fast-forward, so never merge, squash, or rebase `develop` into it:
+the two histories would part, and the next release couldn't fast-forward.
+
+### Hotfixes
+
+A fix the last release can't wait for goes to `master`, since `develop` holds work the release
+doesn't have:
+
+1. Branch from `master` with a `hotfix/` name
+   (`git switch --no-track -c hotfix/<name> origin/master`) and open the pull request with
+   `gh pr create --base master`. A fix to this site is done once that merges: it deploys when
+   CI passes on `master`.
+2. For a patch release, bump the version on the hotfix branch too. Once it's merged, follow
+   the steps above from an up-to-date `master`, with `make release-check RELEASE_BRANCH=master`.
+   `make release-promote` then has nothing to push.
+3. Merge `master` into `develop`, through a branch of `develop`, and merge that pull request
+   with a merge commit, never a squash. `develop` then has everything `master` does, so the
+   next release can fast-forward it:
+
+    ```bash
+    git fetch origin
+    git switch --no-track -c merge-master-into-develop origin/develop
+    git merge --no-ff origin/master
+    git push -u origin merge-master-into-develop
+    gh pr create --base develop
+    gh pr merge --merge
+    ```
+
+### Publishing credentials
+
+`make publish-maven-central`, and `make publish-snapshot`, which publishes a `-SNAPSHOT` of the
+version instead, both need `GPG_SIGNING_KEY_ID` naming a key in the local GPG keyring, and they
+read their secrets from the macOS keychain:
 
 | Keychain entry | Account | Holds |
 | --- | --- | --- |
@@ -218,18 +280,20 @@ its value.
 
 `.github/workflows/ci.yml` has two jobs:
 
-- **TLA+ models** — `./specs/tlc.sh`, on every pull request and every push to `master`.
+- **TLA+ models** — `./specs/tlc.sh`, on every pull request and every push to `develop` or
+  `master`.
 - **Build & test** — `detekt`, then, on a pull request, only a compile of every main and
   test source set (the website's snippet sources included), `lintKotlin`, and
-  `checkKotlinAbi` (the published API against the `api/` dumps). A push to `master` runs
-  the full suite instead, less the Lincheck checks:
+  `checkKotlinAbi` (the published API against the `api/` dumps). A push to `develop` or
+  `master` runs the full suite instead, less the Lincheck checks:
   `check koverXmlReport -PuseTestcontainers -PskipLincheck`, with a coverage upload.
 
 !!! warning "Pull-request CI does not run the tests"
 
     The Testcontainers suite takes 30+ minutes on a hosted runner, so a pull request is
     only compiled, linted, and API-checked. Run `make tests-tc` locally and see it pass
-    before the PR merges; the full run on `master` is a check after the fact, not a gate.
+    before the PR merges; the full run on `develop` is a check after the fact, though a
+    release needs it to have passed.
 
 !!! note "`check` and `koverXmlReport` must stay in one Gradle invocation"
 
@@ -237,12 +301,12 @@ its value.
     cache and makes the rerun hang against `localhost:2379`. The comments in `ci.yml`
     record this and the codecov report-path quirk — read them before editing.
 
-`.github/workflows/docs.yml` builds the site on every PR. It deploys only after CI passes
-on a push to `master`, building the commit CI verified, so a site whose snippets no longer
-compile never goes out.
+`.github/workflows/docs.yml` builds the site on every PR and every push to `develop`. It
+deploys only after CI passes on a push to `master`, building the commit CI verified, so a site
+whose snippets no longer compile never goes out, and the live site describes the last release.
 
 `.github/workflows/zizmor.yml` audits the workflows with
-[zizmor](https://docs.zizmor.sh) on every pull request and push to `master`, and its
+[zizmor](https://docs.zizmor.sh) on every pull request and push to `develop` or `master`, and its
 **Audit workflows** job must pass before a PR can merge. `make zizmor` runs the same
 release locally. Every action is pinned to a commit SHA with its release in a trailing
 comment; Dependabot (`.github/dependabot.yml`) proposes the week's action updates in one

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [develop, master]
   pull_request:
 
 # Least privilege: the jobs only read the repo. Only the coverage job, which runs none
@@ -16,7 +16,9 @@ concurrency:
 
 # Pull requests compile and lint only: the Testcontainers suite takes 30+ minutes on a
 # hosted runner, so it is run locally (make tests-tc) before a PR merges. Pushes to
-# master still run the full suite and upload coverage, as a check after the merge.
+# develop, where pull requests go, and to master, which moves only at a release, run the
+# full suite and upload coverage: on develop as a check after the merge, which
+# make release-check requires, and on master as the gate for the docs site's deploy.
 # The TLA+ models (specs/) take seconds, so they run on every pull request and push.
 jobs:
   tla:
@@ -63,6 +65,10 @@ jobs:
         # v6's caching is a proprietary component under Gradle's Terms of Use
         # (https://gradle.com/legal/terms-of-use/), accepted by using it.
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          # By default only the default branch, master, saves the cache, and it moves only at a
+          # release, so every other build would restore a cache as old as the last one
+          cache-read-only: ${{ github.ref != 'refs/heads/develop' && github.ref != 'refs/heads/master' }}
 
       - name: Detekt
         run: ./gradlew detekt

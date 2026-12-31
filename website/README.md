@@ -1,8 +1,9 @@
 # etcd-recipes documentation site
 
 The source for <https://pambrose.github.io/etcd-recipes/>, built with
-[Zensical](https://zensical.org). Published from `master` by
-[`.github/workflows/docs.yml`](../.github/workflows/docs.yml).
+[Zensical](https://zensical.org). Published from `master`, which holds the last release, by
+[`.github/workflows/docs.yml`](../.github/workflows/docs.yml), so a change merged to `develop`
+goes live with the next release.
 
 ## Layout
 
