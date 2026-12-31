@@ -26,17 +26,26 @@ JDK 17 toolchain (configured in `build.gradle.kts` via `kotlin { jvmToolchain(17
 - `make site` — serve the documentation site locally
 - `make docs-check` — compile the website code snippets, then build the site in strict mode (both halves of what CI checks: `ci.yml` compiles the snippets, `docs.yml` builds the site)
 - `make versions` — `./gradlew dependencyUpdates --no-parallel`, listing only the dependencies (and Gradle) with newer versions, plus any that could not be checked (the formatter is in `configureVersions()` in `build.gradle.kts`); `make versions-all` prints the plugin's full plain report, up-to-date dependencies included
+- `make release-check` / `make release-tag` / `make release-promote` — check that this checkout is fit to release (publishes nothing) / tag HEAD as the version and push the tag / fast-forward `master` to the release (see Branches)
 - `make publish-local` / `make publish-maven-central` / `make publish-snapshot` — publish to `~/.m2` / sign, publish, and release the current version to Maven Central / publish a `-SNAPSHOT` of it there. The Maven Central targets need `GPG_SIGNING_KEY_ID` and read every secret from the macOS keychain, passing it to that Gradle run alone (never `~/.gradle/gradle.properties`): the key's passphrase (`gradle-signing-password`, account `gpg-signing`) and a Central Portal user token (`maven-central-username` / `maven-central-password`, account `maven-central`). `_check-gpg-env` and `_check-maven-central-env` fail before Gradle starts when an entry is missing; the comment above `MAVEN_CENTRAL_ENV` has the `security add-generic-password` commands
 - `make refresh` — refresh dependencies
 - `make upgrade-wrapper` — bumps the Gradle wrapper
 
-GitHub CI does not run the test suite on pull requests — it only compiles every source set, lints, checks the public API dumps, audits the workflows with zizmor, and runs the TLA+ models (the Testcontainers suite takes 30+ minutes on a hosted runner). Run `make tests-tc` locally and confirm it passes before a PR merges. Pushes to `master` still run the full suite and upload coverage. `.github/workflows/cleanup.yml` prunes old workflow runs every Monday; its 30-day `retain_days` matches the repository's Actions log retention, a GitHub setting (Settings > Actions > General) that isn't in the repo, so change the two together.
+GitHub CI does not run the test suite on pull requests — it only compiles every source set, lints, checks the public API dumps, audits the workflows with zizmor, and runs the TLA+ models (the Testcontainers suite takes 30+ minutes on a hosted runner). Run `make tests-tc` locally and confirm it passes before a PR merges. Each push to `develop` or `master` runs the full suite and uploads coverage, so watch `develop`'s run after a merge: a failure there stops the next release. `.github/workflows/cleanup.yml` prunes old workflow runs every Monday; its 30-day `retain_days` matches the repository's Actions log retention, a GitHub setting (Settings > Actions > General) that isn't in the repo, so change the two together.
 
 Run a single test class:
 ```
 ./gradlew :etcd-recipes-core:test --tests "io.etcd.recipes.barrier.DistributedBarrierTests"
 ```
 Tests use JUnit 5 (`useJUnitPlatform()`) plus Kotest assertions. When adding new Kotlin tests, prefer Kotest with `StringSpec()` and an `init {}` block, plus MockK where appropriate. Coverage is Kover (the project moved off Jacoco in 0.10.0).
+
+## Branches
+
+Pull requests go to `develop`, never `master`: open them with `gh pr create --base develop`, since GitHub offers `master`, the default branch, as the base. Branch from, plan against, and rebase onto `origin/develop`. `master` holds the last release, which GitHub shows visitors and the documentation site deploys from. Only a release moves it, fast-forwarding it to the release commit on `develop` (`make release-promote`), so never squash, merge, or rebase `develop` into it, which would leave the two histories apart. The `Check base branch` job fails a pull request into `master` from any branch but a `hotfix/` one.
+
+Dependabot's version updates go to `develop` (`target-branch`), but its security updates always open against `master`, whatever the config says: retarget each with `gh pr edit <number> --base develop`.
+
+A release is cut from an up-to-date `develop`: `make release-check`, `make publish-maven-central`, `make release-tag`, the GitHub release (`gh release create <version> --verify-tag`), then `make release-promote`. Push the tag first: `gh release create` tags `master`, the previous release, when the tag doesn't exist, and a tag here can't be moved or deleted. A fix the last release can't wait for goes to `master` from a `hotfix/` branch, and `master` is then merged into `develop` with a merge commit, never a squash, through a branch of `develop`. The website's `contributing.md` has both procedures (Releasing, Hotfixes).
 
 ## Running etcd locally
 
@@ -102,7 +111,7 @@ Test JVMs fork per class (`forkEvery=1`) so background threads / etcd watch conn
 
 ## Versioning
 
-The current development branch is named after the version (e.g. `0.13.1`). Library version lives in `gradle.properties` (`version=...`); Kotlin/dependency versions live in `gradle/libs.versions.toml`; bump both when releasing. All modules share the one version.
+Library version lives in `gradle.properties` (`version=...`); Kotlin/dependency versions live in `gradle/libs.versions.toml`; bump both when releasing. All modules share the one version.
 
 The published core coordinate changed in 0.12.0: `com.pambrose:etcd-recipes` → **`com.pambrose:etcd-recipes-core`** (the artifactId derives from the Gradle module name). The satellite modules publish under their own module names. The bare `etcd-recipes` prefix still names the repo, the Dokka footer, and the sibling modules — only the core module carries the `-core` suffix.
 

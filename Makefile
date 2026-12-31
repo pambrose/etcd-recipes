@@ -1,8 +1,8 @@
 .PHONY: default help tla clean clean-all stop etcd-start etcd-stop build tests tests-tc tests-container all-tests coverage kdocs \
         site clean-site check-site upgrade-site docs-check \
         lint detekt detekt-baseline zizmor advisories api-check api-dump refresh versions versions-all publish-local publish-local-snapshot \
-        publish-snapshot publish-maven-central upgrade-wrapper \
-        _check-gpg-env _check-maven-central-env _require-version _require-gradle-version
+        publish-snapshot publish-maven-central release-check release-tag release-promote upgrade-wrapper \
+        _check-gpg-env _check-maven-central-env _check-release-tag _require-version _require-gradle-version
 
 VERSION := $(shell sed -n 's/^version=\(.*\)/\1/p' gradle.properties)
 GRADLE_VERSION := $(shell sed -n 's/^gradle-wrapper = "\(.*\)"/\1/p' gradle/libs.versions.toml)
@@ -10,6 +10,15 @@ GRADLE_VERSION := $(shell sed -n 's/^gradle-wrapper = "\(.*\)"/\1/p' gradle/libs
 # The zizmor release `make zizmor` runs; keep it equal to the `version:` input in
 # .github/workflows/zizmor.yml so the local audit and CI's are the same.
 ZIZMOR_VERSION := 1.31.1
+
+# Releases are cut from this branch: develop, where pull requests go, or master for a hotfix
+# (`make release-check RELEASE_BRANCH=master`).
+RELEASE_BRANCH ?= develop
+
+# The default branch, which holds the last release: GitHub shows it to visitors, and the docs
+# site deploys from it. release-promote fast-forwards it to each release, and nothing else moves
+# it but a hotfix.
+RELEASED_BRANCH := master
 
 # The uv project root: where pyproject.toml and uv.lock live. The check-site /
 # upgrade-site targets cd here so `uv lock` finds the project.
@@ -174,6 +183,50 @@ publish-snapshot: _require-version _check-gpg-env _check-maven-central-env ## Pu
 publish-maven-central: _require-version _check-gpg-env _check-maven-central-env advisories ## Publish and release the current version to Maven Central
 	$(GPG_ENV) $(MAVEN_CENTRAL_ENV) ./gradlew publishAndReleaseToMavenCentral
 
+# Publishes nothing. The commit's CI checks include the full test suite, which pull requests
+# don't run, so "build & test" must be among them: with [skip ci], say, a lone passing check
+# could be the whole list.
+release-check: _require-version ## Fail unless this checkout is fit to release VERSION (publishes nothing)
+	@test -z "$$(git status --porcelain)" \
+		|| { echo "ERROR: the working tree is dirty; commit or stash first" >&2; exit 1; }
+	@branch=$$(git rev-parse --abbrev-ref HEAD); [ "$$branch" = "$(RELEASE_BRANCH)" ] \
+		|| { echo "ERROR: releases are cut from $(RELEASE_BRANCH), not $$branch" >&2; exit 1; }
+	@git fetch -q origin $(sort $(RELEASE_BRANCH) $(RELEASED_BRANCH)) \
+		&& [ "$$(git rev-parse HEAD)" = "$$(git rev-parse origin/$(RELEASE_BRANCH))" ] \
+		|| { echo "ERROR: HEAD is not origin/$(RELEASE_BRANCH); pull or push first" >&2; exit 1; }
+	@git merge-base --is-ancestor origin/$(RELEASED_BRANCH) HEAD \
+		|| { echo "ERROR: origin/$(RELEASED_BRANCH) has commits HEAD lacks, so it can't fast-forward to the release;" \
+			"merge it into $(RELEASE_BRANCH) first" >&2; exit 1; }
+	@$(MAKE) --no-print-directory _check-release-tag
+	@runs=$$(gh api "repos/{owner}/{repo}/commits/$$(git rev-parse HEAD)/check-runs" --paginate \
+		--jq '.check_runs[] | "\(.status) \(.conclusion) \(.name)"') \
+		|| { echo "ERROR: could not read HEAD's CI checks from GitHub; is gh logged in?" >&2; exit 1; }; \
+	failed=$$(echo "$$runs" | grep -Ev '^(completed (success|skipped|neutral) |$$)' | sed 's/^/  /'); \
+	[ -z "$$failed" ] || { printf 'ERROR: CI has not passed for HEAD:\n%s\n' "$$failed" >&2; exit 1; }; \
+	echo "$$runs" | grep -qFx 'completed success build & test' \
+		|| { echo "ERROR: CI's full test suite (build & test) has not run for HEAD" >&2; exit 1; }
+	@echo "Ready to release $(VERSION) from $$(git rev-parse --short HEAD)"
+
+# `gh release create` tags the default branch, master, when the tag doesn't exist, which is the
+# previous release, and the repository's tags can't be moved or deleted. So push the tag from the
+# released commit first, then create the release on it with --verify-tag. A tag already on HEAD,
+# from a release that stopped partway, is pushed again; one on another commit fails.
+release-tag: _require-version _check-release-tag ## Tag HEAD as VERSION and push the tag (before creating the GitHub release)
+	@git rev-parse -q --verify "refs/tags/$(VERSION)" >/dev/null || git tag "$(VERSION)"
+	@git push --quiet origin "refs/tags/$(VERSION)" \
+		&& echo "Tagged $$(git rev-parse --short HEAD) as $(VERSION) and pushed the tag"
+
+# The release's last step. The push is never forced, so a master that has commits the release
+# lacks is refused, not overwritten; master's branch protection lets only an admin push to it.
+# CI then runs on master, and its success deploys the docs site. A hotfix, released from master,
+# has nothing to push.
+release-promote: _require-version ## Fast-forward master to the release, once VERSION is tagged and published
+	@tagged=$$(git rev-parse -q --verify "refs/tags/$(VERSION)^{commit}"); \
+	[ -n "$$tagged" ] && [ "$$tagged" = "$$(git rev-parse HEAD)" ] \
+		|| { echo "ERROR: HEAD isn't tagged $(VERSION); make release-tag tags it" >&2; exit 1; }; \
+	git push --quiet origin "HEAD:refs/heads/$(RELEASED_BRANCH)" \
+		&& echo "Fast-forwarded $(RELEASED_BRANCH) to $$(git rev-parse --short HEAD), the $(VERSION) release"
+
 # Gradle's documented upgrade procedure: the first run rewrites
 # gradle-wrapper.properties using the *old* wrapper jar; the second run
 # regenerates the wrapper itself with the new version.
@@ -200,6 +253,13 @@ _check-maven-central-env:
 			exit 1; \
 		fi; \
 	done
+
+# Fails when VERSION's tag is on another commit than HEAD. One on HEAD is that of a release that
+# stopped partway.
+_check-release-tag:
+	@tagged=$$(git rev-parse -q --verify "refs/tags/$(VERSION)^{commit}"); \
+	[ -z "$$tagged" ] || [ "$$tagged" = "$$(git rev-parse HEAD)" ] \
+		|| { echo "ERROR: tag $(VERSION) is on another commit; bump the version" >&2; exit 1; }
 
 _require-version:
 	@[ -n "$(VERSION)" ] || { echo "ERROR: Could not determine project version from gradle.properties" >&2; exit 1; }

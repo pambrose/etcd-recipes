@@ -3,19 +3,26 @@ name: Documentation
 on:
   # Deploy only what CI passed: a push to master runs CI (which compiles every snippet
   # source set and runs the full suite), and CI's success on that push runs this. A
-  # site whose snippets no longer compile never deploys.
+  # site whose snippets no longer compile never deploys. Master moves only with a release
+  # or a hotfix (CLAUDE.md's Branches), so the live site describes the last release, never
+  # what has merged to develop since.
   # zizmor flags every workflow_run (dangerous-triggers): it runs with this repo's
   # token even when a fork's PR fired the CI run. The build job's `if` admits only a
-  # CI run triggered by a push, and CI runs on pushes to master alone, so fork code
-  # never gets here.
+  # CI run triggered by a push, and `branches` only one to master, so fork code never
+  # gets here.
+  # Never add develop to `branches`: a workflow_run's github.ref is always the default
+  # branch, master, so the deploy job would publish develop's site.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CI]
     types: [completed]
     branches: [master]
-  # Build (but don't deploy) on PRs. The docs embed code snippets from the Gradle
-  # test source sets via pymdownx.snippets with check_paths = true, so this job
-  # catches a doc that points at a snippet section someone renamed or deleted.
+  # Build (but don't deploy) on PRs and on pushes to develop. The docs embed code
+  # snippets from the Gradle test source sets via pymdownx.snippets with
+  # check_paths = true, so this job catches a doc that points at a snippet section
+  # someone renamed or deleted.
   pull_request:
+  push:
+    branches: [develop]
   workflow_dispatch:
 
 # Least privilege by default: the build job only reads the repo. The Pages
@@ -72,8 +79,8 @@ jobs:
           path: website/etcd-recipes/site
 
   deploy:
-    # Only master deploys (after CI passed there, or when run by hand); PRs stop after
-    # the build job above.
+    # Only master deploys (after CI passed there, or when run by hand); PRs and pushes to
+    # develop stop after the build job above.
     if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
     needs: build
     permissions:

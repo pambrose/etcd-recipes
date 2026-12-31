@@ -236,6 +236,13 @@ Leader election:
 
 ### Changed (CI)
 
+- Pull requests go to a new `develop` branch, and `master`, the default branch, holds the last
+  release, so the README and the documentation site no longer describe what isn't released.
+  A release is cut from `develop` (`make release-check`, `make release-tag`), and
+  `make release-promote` then fast-forwards `master` to it, which deploys the site. CI and
+  zizmor run on pushes to both branches, Dependabot's updates go to `develop`, and a new check
+  fails a pull request into `master` that isn't from a `hotfix/` branch. The contributing page
+  has the release and hotfix steps.
 - Coverage uploads authenticate to Codecov with GitHub's OIDC token instead of a stored
   upload token. They run in their own job, so the job that runs the build can't request one.
 - CI's full test run on master leaves out the Lincheck model checks (`-PskipLincheck`).

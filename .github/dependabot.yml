@@ -1,9 +1,13 @@
 # Keeps the SHA-pinned actions in .github/workflows current: Dependabot rewrites both
 # the commit SHA and its trailing `# vX.Y.Z` comment. Gradle and website dependencies
 # are updated by hand (make versions, make check-site).
+# Updates go to develop, where pull requests go (see CLAUDE.md's Branches). A security update
+# ignores target-branch and always opens against master, the default branch; its pull request
+# fails the base branch check until it's retargeted with `gh pr edit <number> --base develop`.
 version: 2
 updates:
   - package-ecosystem: github-actions
+    target-branch: develop
     directory: /
     schedule:
       interval: weekly
