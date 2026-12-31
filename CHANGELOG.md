@@ -234,13 +234,15 @@ Leader election:
   them in `~/.gradle/gradle.properties`, where every Gradle build on the machine sees them.
   Either target stops before Gradle starts when an entry is missing or empty. The
   contributing page has the one-time setup.
+- `make release` does a whole release: it checks the checkout, runs the full test suite, asks,
+  publishes to Maven Central, tags the commit, and fast-forwards `master` to it.
 
 ### Changed (CI)
 
 - Pull requests go to a new `develop` branch, and `master`, the default branch, holds the last
   release, so the README and the documentation site no longer describe what isn't released.
-  A release is cut from `develop` (`make release-check`, `make release-tag`), and
-  `make release-promote` then fast-forwards `master` to it, which deploys the site. CI and
+  A release is cut from `develop` (`make release`), and `master` is then fast-forwarded to it,
+  which deploys the site. CI and
   zizmor run on pushes to both branches, Dependabot's updates go to `develop`, and a new check
   fails a pull request into `master` that isn't from a `hotfix/` branch. The contributing page
   has the release and hotfix steps.

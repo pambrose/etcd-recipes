@@ -209,20 +209,31 @@ is the reliable way to catch them; do not rely on the list of files staying accu
 
 ## Releasing
 
-Merge those changes to `develop`, wait for CI to pass there, then, from an up-to-date
-`develop`:
+Merge those changes to `develop`, wait for CI to pass there, then run `make release` from an
+up-to-date `develop`. It needs Docker, a logged-in `gh`, and the
+[publishing credentials](#publishing-credentials), and it stops at the first step that fails:
 
 1. `make release-check` publishes nothing. It fails unless the checkout is clean and is what
    `origin/develop` has, CI passed for the commit with the full test suite, the version isn't
-   tagged on another commit, and `master` can fast-forward to it.
-2. `make publish-maven-central` signs every module, publishes it, and releases it to Maven
+   tagged on another commit or already on Maven Central, `master` can fast-forward to it, and
+   the publishing credentials are there.
+2. `make advisories` and `make tests-tc` check the dependencies and run the full test suite,
+   with the Lincheck model checks that CI leaves out.
+3. It lists what it is about to publish and asks. Nothing has been published before this, and
+   a Maven Central release can't be removed.
+4. `make publish-maven-central` signs every module, publishes it, and releases it to Maven
    Central.
-3. `make release-tag` tags the commit with the version and pushes the tag.
-4. `gh release create <version> --verify-tag --title v<version>` creates the GitHub release on
-   that tag. Without the tag, it would tag `master`, the previous release, and a pushed tag
-   can't be moved or deleted.
-5. `make release-promote` fast-forwards `master` to the release. CI runs there, and once it
+5. `make release-tag` tags the commit with the version and pushes the tag.
+6. `make release-promote` fast-forwards `master` to the release. CI runs there, and once it
    passes, this site deploys.
+
+Leave the checkout alone while it runs: publishing, tagging, and promoting refuse to go on once
+`HEAD` or a file has changed. If it stops after publishing, check out the released commit and run
+the remaining steps by hand, since `make release-check` refuses a version that Maven Central has.
+
+Then create the GitHub release with the command it prints,
+`gh release create <version> --verify-tag --title v<version> --notes-file <notes>`. Without the
+tag, that would tag `master`, and a pushed tag can't be moved or deleted.
 
 `master` moves only by that fast-forward, so never merge, squash, or rebase `develop` into it:
 the two histories would part, and the next release couldn't fast-forward.
@@ -236,9 +247,9 @@ doesn't have:
    (`git switch --no-track -c hotfix/<name> origin/master`) and open the pull request with
    `gh pr create --base master`. A fix to this site is done once that merges: it deploys when
    CI passes on `master`.
-2. For a patch release, bump the version on the hotfix branch too. Once it's merged, follow
-   the steps above from an up-to-date `master`, with `make release-check RELEASE_BRANCH=master`.
-   `make release-promote` then has nothing to push.
+2. For a patch release, bump the version on the hotfix branch too. Once it's merged, run
+   `make release RELEASE_BRANCH=master` from an up-to-date `master`. Its last step,
+   `make release-promote`, then has nothing to push.
 3. Merge `master` into `develop`, through a branch of `develop`, and merge that pull request
    with a merge commit, never a squash. `develop` then has everything `master` does, so the
    next release can fast-forward it:

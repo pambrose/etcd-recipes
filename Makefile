@@ -3,7 +3,7 @@
         site clean-site check-site upgrade-site docs-check \
         lint detekt detekt-baseline zizmor advisories api-check api-dump refresh versions versions-all \
         publish-local publish-local-snapshot publish-snapshot publish-maven-central \
-        release-check release-tag release-promote upgrade-wrapper \
+        release release-check _confirm-release release-tag release-promote upgrade-wrapper \
         _check-gpg-env _check-maven-central-env _check-release-tag _require-version _require-gradle-version
 
 VERSION := $(shell sed -n 's/^version=\(.*\)/\1/p' gradle.properties)
@@ -21,6 +21,28 @@ RELEASE_BRANCH ?= develop
 # site deploys from it. release-promote fast-forwards it to each release, and nothing else moves
 # it but a hotfix.
 RELEASED_BRANCH := master
+
+# The commit a release publishes and tags: HEAD when make starts. It is exported, so every step
+# `make release` runs gets the same commit, and publishing, tagging, and promoting refuse to run
+# once HEAD has moved off it or the working tree has changed, however long the tests and the
+# prompt took.
+ifndef RELEASE_SHA
+RELEASE_SHA := $(shell git rev-parse -q --verify HEAD 2>/dev/null)
+endif
+export RELEASE_SHA
+
+# Shell text that fails, ending its error with $(1), unless HEAD is RELEASE_SHA and the working
+# tree is clean.
+check_release_commit = \
+	head=$$(git rev-parse HEAD) && [ -n "$(RELEASE_SHA)" ] && [ "$$head" = "$(RELEASE_SHA)" ] \
+		|| { echo "ERROR: HEAD is $$head, not $(RELEASE_SHA), the commit being released; $(1)" >&2; exit 1; }; \
+	[ -z "$$(git status --porcelain)" ] \
+		|| { echo "ERROR: the working tree is dirty; $(1)" >&2; exit 1; };
+
+# What a release publishes, as com.pambrose:<artifact>: the modules with a public API reference
+# dump, which every published module has (configurePublishing() in build.gradle.kts).
+MAVEN_ARTIFACTS := $(sort $(patsubst %/api/,%,$(dir $(wildcard */api/*.api))))
+MAVEN_CENTRAL_URL := https://repo1.maven.org/maven2/com/pambrose
 
 # The uv project root: where pyproject.toml and uv.lock live. The check-site /
 # upgrade-site targets cd here so `uv lock` finds the project.
@@ -183,14 +205,51 @@ publish-snapshot: _require-version _check-gpg-env _check-maven-central-env ## Pu
 	$(GPG_ENV) $(MAVEN_CENTRAL_ENV) ./gradlew -PoverrideVersion=$(VERSION)-SNAPSHOT publishToMavenCentral
 
 publish-maven-central: _require-version _check-gpg-env _check-maven-central-env advisories ## Publish and release the current version to Maven Central
+	@$(call check_release_commit,nothing was published)
 	$(GPG_ENV) $(MAVEN_CENTRAL_ENV) ./gradlew publishAndReleaseToMavenCentral
+
+# Each step runs only if the one before it passed, so nothing is published until release-check,
+# the advisories, and the full test suite have passed and you've said yes. CI's run, which
+# release-check requires, leaves out the Lincheck model checks, and its results can come from
+# Gradle's build cache; tests-tc runs everything afresh. Once it is published, release-tag tags
+# the commit and release-promote fast-forwards master to it. The GitHub release needs a written
+# summary, so creating it is printed as the next step. After a release that stopped partway,
+# finish with the remaining targets: release-check refuses a version that Maven Central already
+# has.
+release: ## Check, test, publish VERSION to Maven Central (asks first), tag it, and move master to it
+	$(MAKE) release-check
+	$(MAKE) advisories
+	$(MAKE) tests-tc
+	@$(MAKE) --no-print-directory _confirm-release
+	$(MAKE) publish-maven-central
+	$(MAKE) release-tag
+	$(MAKE) release-promote
+	@prev=$$(git describe --tags --abbrev=0 "$(RELEASE_SHA)^" 2>/dev/null); \
+	echo; \
+	echo "Published $(VERSION) to Maven Central, pushed its tag, and moved $(RELEASED_BRANCH) to it."; \
+	echo "It can take 10-30 minutes to appear under $(MAVEN_CENTRAL_URL)."; \
+	if gh release view "$(VERSION)" >/dev/null 2>&1; then \
+		echo "The GitHub release $(VERSION) already exists."; \
+	else \
+		echo "Next: create the GitHub release (tag $(VERSION), title v$(VERSION)) with a summary that ends with"; \
+		echo "  **Full Changelog**: https://github.com/pambrose/etcd-recipes/compare/$$prev...$(VERSION)"; \
+		echo "  gh release create $(VERSION) --verify-tag --title v$(VERSION) --notes-file <notes>"; \
+	fi; \
+	if [ "$(RELEASE_BRANCH)" = "$(RELEASED_BRANCH)" ]; then \
+		echo "Then merge $(RELEASED_BRANCH) into develop with a merge commit (contributing.md's Hotfixes)."; \
+	fi
+
+_confirm-release:
+	@echo "About to publish $(VERSION) from $$(git rev-parse --short "$(RELEASE_SHA)"). A Maven Central release can't be removed."
+	@for artifact in $(MAVEN_ARTIFACTS); do echo "  com.pambrose:$$artifact:$(VERSION)"; done
+	@printf 'Continue? [y/N] ' && read ans && [ "$$ans" = "y" ] || { echo "Nothing published."; exit 1; }
 
 # Publishes nothing. The commit's CI checks include the full test suite, which pull requests
 # don't run, so "build & test" must be among them: with [skip ci], say, a lone passing check
-# could be the whole list.
-release-check: _require-version ## Fail unless this checkout is fit to release VERSION (publishes nothing)
-	@test -z "$$(git status --porcelain)" \
-		|| { echo "ERROR: the working tree is dirty; commit or stash first" >&2; exit 1; }
+# could be the whole list. Maven Central must answer 404 for each artifact at VERSION: any other
+# answer, a failed connection included, fails the check.
+release-check: _require-version _check-gpg-env _check-maven-central-env ## Fail unless this checkout is fit to release VERSION (publishes nothing)
+	@$(call check_release_commit,a release is cut from a clean checkout)
 	@branch=$$(git rev-parse --abbrev-ref HEAD); [ "$$branch" = "$(RELEASE_BRANCH)" ] \
 		|| { echo "ERROR: releases are cut from $(RELEASE_BRANCH), not $$branch" >&2; exit 1; }
 	@git fetch -q origin $(sort $(RELEASE_BRANCH) $(RELEASED_BRANCH)) \
@@ -207,22 +266,33 @@ release-check: _require-version ## Fail unless this checkout is fit to release V
 	[ -z "$$failed" ] || { printf 'ERROR: CI has not passed for HEAD:\n%s\n' "$$failed" >&2; exit 1; }; \
 	echo "$$runs" | grep -qFx 'completed success build & test' \
 		|| { echo "ERROR: CI's full test suite (build & test) has not run for HEAD" >&2; exit 1; }
+	@for artifact in $(MAVEN_ARTIFACTS); do \
+		code=$$(curl -sI -o /dev/null -w '%{http_code}' "$(MAVEN_CENTRAL_URL)/$$artifact/$(VERSION)/$$artifact-$(VERSION).pom"); \
+		case "$$code" in \
+			404) ;; \
+			200) echo "ERROR: com.pambrose:$$artifact:$(VERSION) is already on Maven Central; bump the version, or" \
+				"finish a release that stopped partway with make release-tag and make release-promote" >&2; exit 1;; \
+			*) echo "ERROR: could not check Maven Central for com.pambrose:$$artifact:$(VERSION) (HTTP $$code)" >&2; exit 1;; \
+		esac; \
+	done
 	@echo "Ready to release $(VERSION) from $$(git rev-parse --short HEAD)"
 
 # `gh release create` tags the default branch, master, when the tag doesn't exist, which is the
 # previous release, and the repository's tags can't be moved or deleted. So push the tag from the
 # released commit first, then create the release on it with --verify-tag. A tag already on HEAD,
 # from a release that stopped partway, is pushed again; one on another commit fails.
-release-tag: _require-version _check-release-tag ## Tag HEAD as VERSION and push the tag (before creating the GitHub release)
+release-tag: _require-version _check-release-tag ## Tag HEAD as VERSION and push the tag (make release runs it after publishing)
+	@$(call check_release_commit,nothing was tagged)
 	@git rev-parse -q --verify "refs/tags/$(VERSION)" >/dev/null || git tag "$(VERSION)"
 	@git push --quiet origin "refs/tags/$(VERSION)" \
 		&& echo "Tagged $$(git rev-parse --short HEAD) as $(VERSION) and pushed the tag"
 
-# The release's last step. The push is never forced, so a master that has commits the release
+# make release's last step. The push is never forced, so a master that has commits the release
 # lacks is refused, not overwritten; master's branch protection lets only an admin push to it.
 # CI then runs on master, and its success deploys the docs site. A hotfix, released from master,
 # has nothing to push.
-release-promote: _require-version ## Fast-forward master to the release, once VERSION is tagged and published
+release-promote: _require-version ## Fast-forward master to the release (make release runs it after tagging)
+	@$(call check_release_commit,nothing was pushed)
 	@tagged=$$(git rev-parse -q --verify "refs/tags/$(VERSION)^{commit}"); \
 	[ -n "$$tagged" ] && [ "$$tagged" = "$$(git rev-parse HEAD)" ] \
 		|| { echo "ERROR: HEAD isn't tagged $(VERSION); make release-tag tags it" >&2; exit 1; }; \
