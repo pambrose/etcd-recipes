@@ -7,13 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.13.1] - 2026-12-26
+## [0.14.0] - 2026-12-31
 
-A maintenance release: newer dependencies, a stricter build, a fix for a hang in
-`LeaderSelector.close()`, and fixes for 25 issues that a code review found. The public API
-gains one exception type, `UndecodableItemException`; nothing in it was changed or removed,
-which the new ABI check confirms against reference dumps taken from the 0.13.0 sources. Kotlin
-callers now need Kotlin 2.4 or newer.
+Fixes a hang in `LeaderSelector.close()` and 25 issues that a code review found, keeps
+`close()` and timed waits short while etcd is unreachable, and brings newer dependencies and a
+stricter build. This is a minor release rather than a patch because Kotlin callers now need
+Kotlin 2.4 or newer and some behaviors changed, as listed below. The public API gains one
+exception type, `UndecodableItemException`; nothing in it was changed or removed, which the new
+ABI check confirms against reference dumps taken from the 0.13.0 sources.
 
 ### Behavior changes to know about
 
@@ -248,7 +249,7 @@ Leader election:
 - CI's full test run on master leaves out the Lincheck model checks (`-PskipLincheck`).
   They're CPU-heavy, and on a 2-core runner they pushed the suite past its 40-minute
   timeout. They still run locally with `make tests` and `make tests-tc`.
-- That test run may take 55 minutes (from 40), and its job 60 (from 45): on a slow runner, a run
+- That test run may take 55 minutes (from 40), and its job 65 (from 45): on a slow runner, a run
   whose tests all passed came within about three minutes of the limit.
 - A zizmor workflow audits the GitHub Actions workflows on every pull request and master
   push; `make zizmor` runs the same zizmor release locally.
