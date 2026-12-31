@@ -38,7 +38,6 @@ import io.grpc.StatusRuntimeException
 import io.kotest.assertions.withClue
 import io.kotest.core.spec.style.StringSpec
 import io.kotest.matchers.collections.shouldBeEmpty
-import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.comparables.shouldBeGreaterThan
 import io.kotest.matchers.nulls.shouldBeNull
 import io.kotest.matchers.shouldBe
@@ -378,7 +377,10 @@ class LeaderSelectorCandidacyTests : StringSpec() {
             withClue("the standby stayed LOST, though it may write now") {
               pollUntil(40.seconds) { standby.isHealthy() } shouldBe true
             }
-            LeaderSelector.getParticipants(etcd, path) shouldHaveSize 2
+            // It registers on a thread of its own, which may be a retry behind the claim that made it healthy
+            withClue("the standby isn't listed, though it may write now") {
+              pollUntil(15.seconds) { LeaderSelector.getParticipants(etcd, path).size == 2 } shouldBe true
+            }
           }
         }
         etcd.deleteChildren(path)

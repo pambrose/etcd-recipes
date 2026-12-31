@@ -1,7 +1,9 @@
-.PHONY: default help tla clean clean-all stop etcd-start etcd-stop build tests tests-tc tests-container all-tests coverage kdocs \
+.PHONY: default help tla clean clean-all stop etcd-start etcd-stop build \
+		tests tests-tc tests-container all-tests coverage kdocs \
         site clean-site check-site upgrade-site docs-check \
-        lint detekt detekt-baseline zizmor advisories api-check api-dump refresh versions versions-all publish-local publish-local-snapshot \
-        publish-snapshot publish-maven-central release-check release-tag release-promote upgrade-wrapper \
+        lint detekt detekt-baseline zizmor advisories api-check api-dump refresh versions versions-all \
+        publish-local publish-local-snapshot publish-snapshot publish-maven-central \
+        release-check release-tag release-promote upgrade-wrapper \
         _check-gpg-env _check-maven-central-env _check-release-tag _require-version _require-gradle-version
 
 VERSION := $(shell sed -n 's/^version=\(.*\)/\1/p' gradle.properties)
