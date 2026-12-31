@@ -556,7 +556,7 @@ repositories {
 }
 
 dependencies {
-    implementation("com.pambrose:etcd-recipes-core:0.13.1")
+    implementation("com.pambrose:etcd-recipes-core:0.14.0")
 }
 ```
 
@@ -564,7 +564,7 @@ If you use a version catalog (`gradle/libs.versions.toml`):
 
 ```toml
 [versions]
-etcd-recipes-core = "0.13.1"
+etcd-recipes-core = "0.14.0"
 
 [libraries]
 etcd-recipes-core = { module = "com.pambrose:etcd-recipes-core", version.ref = "etcd-recipes-core" }
@@ -578,7 +578,7 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.pambrose:etcd-recipes-core:0.13.1'
+    implementation 'com.pambrose:etcd-recipes-core:0.14.0'
 }
 ```
 
@@ -589,7 +589,7 @@ dependencies {
     <dependency>
         <groupId>com.pambrose</groupId>
         <artifactId>etcd-recipes-core</artifactId>
-        <version>0.13.1</version>
+        <version>0.14.0</version>
     </dependency>
 </dependencies>
 ```
@@ -611,7 +611,7 @@ want it:
 All four share the core's version:
 
 ```kotlin
-implementation("com.pambrose:etcd-recipes-micrometer:0.13.1")
+implementation("com.pambrose:etcd-recipes-micrometer:0.14.0")
 ```
 
 > **Upgrading from 0.11.0 or earlier:** the core coordinate changed from

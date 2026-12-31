@@ -1,11 +1,12 @@
 # Release Notes
 
-## 0.13.1 — 2026-12-26
+## 0.14.0 — 2026-12-31
 
-A maintenance release. It fixes a hang in leader election and 25 issues from a code review,
-moves the dependencies forward, and guards the public API in the build. The API gains one
-exception type and is otherwise unchanged from 0.13.0. Upgrading is a version bump, as long as
-Kotlin callers are on Kotlin 2.4 or newer, with a few behavior changes to read about first.
+Fixes a hang in leader election and 25 issues from a code review, keeps `close()` short while
+etcd is unreachable, moves the dependencies forward, and guards the public API in the build. The
+API gains one exception type and is otherwise unchanged from 0.13.0. Upgrading is a version bump,
+as long as Kotlin callers are on Kotlin 2.4 or newer, with some behavior changes to read about
+first.
 
 ### Highlights
 
@@ -66,13 +67,13 @@ The [CHANGELOG](CHANGELOG.md) lists every change.
 ### Maven coordinates
 
 ```kotlin
-implementation("com.pambrose:etcd-recipes-core:0.13.1")
+implementation("com.pambrose:etcd-recipes-core:0.14.0")
 
 // optional
-implementation("com.pambrose:etcd-recipes-jackson:0.13.1")
-implementation("com.pambrose:etcd-recipes-micrometer:0.13.1")
-implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.13.1")
-implementation("com.pambrose:etcd-recipes-ktor:0.13.1")
+implementation("com.pambrose:etcd-recipes-jackson:0.14.0")
+implementation("com.pambrose:etcd-recipes-micrometer:0.14.0")
+implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.14.0")
+implementation("com.pambrose:etcd-recipes-ktor:0.14.0")
 ```
 
 ## 0.13.0 — 2026-09-30

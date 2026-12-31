@@ -4,7 +4,7 @@
 shared, gracefully-closed etcd client. It targets **Spring Boot 4.2.x**.
 
 ```kotlin
-implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.13.1")
+implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.14.0")
 ```
 
 That is the entire installation. There is no `@EnableEtcd`, no annotation to add, and

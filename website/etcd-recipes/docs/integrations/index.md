@@ -6,7 +6,7 @@ pull in Jackson only if you want Jackson, and Micrometer only if you want Microm
 
 ## Artifacts
 
-All published to Maven Central under the group `com.pambrose`, at version **0.13.1**.
+All published to Maven Central under the group `com.pambrose`, at version **0.14.0**.
 
 | Artifact | What it gives you |
 | --- | --- |
@@ -20,13 +20,13 @@ All published to Maven Central under the group `com.pambrose`, at version **0.13
 
     ```kotlin
     dependencies {
-      implementation("com.pambrose:etcd-recipes-core:0.13.1")
+      implementation("com.pambrose:etcd-recipes-core:0.14.0")
 
       // Optional, pick what you need:
-      implementation("com.pambrose:etcd-recipes-jackson:0.13.1")
-      implementation("com.pambrose:etcd-recipes-micrometer:0.13.1")
-      implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.13.1")
-      implementation("com.pambrose:etcd-recipes-ktor:0.13.1")
+      implementation("com.pambrose:etcd-recipes-jackson:0.14.0")
+      implementation("com.pambrose:etcd-recipes-micrometer:0.14.0")
+      implementation("com.pambrose:etcd-recipes-spring-boot-starter:0.14.0")
+      implementation("com.pambrose:etcd-recipes-ktor:0.14.0")
     }
     ```
 
@@ -36,13 +36,13 @@ All published to Maven Central under the group `com.pambrose`, at version **0.13
     <dependency>
       <groupId>com.pambrose</groupId>
       <artifactId>etcd-recipes-core</artifactId>
-      <version>0.13.1</version>
+      <version>0.14.0</version>
     </dependency>
     <!-- Optional; each brings etcd-recipes-core transitively. -->
     <dependency>
       <groupId>com.pambrose</groupId>
       <artifactId>etcd-recipes-jackson</artifactId>
-      <version>0.13.1</version>
+      <version>0.14.0</version>
     </dependency>
     ```
 
